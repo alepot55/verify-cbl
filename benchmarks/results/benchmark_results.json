@@ -6,8 +6,8 @@
   "precision": 1.0,
   "recall": 1.0,
   "f1_score": 1.0,
-  "avg_parse_time_ms": 0.1665736180300536,
-  "avg_verification_time_ms": 161.80984709972108,
+  "avg_parse_time_ms": 0.1389545007744649,
+  "avg_verification_time_ms": 167.02370930033794,
   "confusion_matrix": {
     "true_positives": 14,
     "true_negatives": 6,

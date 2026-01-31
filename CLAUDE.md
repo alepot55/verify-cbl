@@ -37,7 +37,7 @@ Usa queste skill quando lavori su questo progetto (invocale con `/skill-name`):
 - **Monte Carlo Fuzzing** as fallback when Z3 times out
 - **LLM-powered translation** with self-correcting verification feedback
 
-**Key Achievement:** 100% accuracy on 42 benchmark cases with hybrid verification approach. Comprehensive test suite with 376+ tests covering all core modules.
+**Key Achievement:** 100% accuracy on 42 benchmark cases with hybrid verification approach. Comprehensive test suite with 399+ tests covering all core modules. Full-file translation with Z3-verified COMPUTE, IF-ELSE, PERFORM VARYING, and MOVE statements.
 
 ## Quick Commands
 

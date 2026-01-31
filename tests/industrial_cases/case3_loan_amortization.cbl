@@ -1,78 +1,78 @@
        IDENTIFICATION DIVISION.
        PROGRAM-ID. LOAN-AMORTIZATION.
       *================================================================*
-      * CASO INDUSTRIALE 3: AMMORTAMENTO MUTUO BANCARIO
-      * - Piano ammortamento alla francese
-      * - Calcolo rata costante
-      * - Quote capitale e interessi
-      * - Spese accessorie e assicurazione
+      * INDUSTRIAL CASE 3: BANK LOAN AMORTIZATION
+      * - French amortization schedule
+      * - Fixed monthly payment calculation
+      * - Principal and interest components
+      * - Fees and insurance costs
       *================================================================*
        DATA DIVISION.
        WORKING-STORAGE SECTION.
-       01 WS-CAPITALE-MUTUO      PIC 9(9)V99 VALUE 250000.00.
-       01 WS-TASSO-ANNUO         PIC 9V9999  VALUE 0.0375.
-       01 WS-TASSO-MENSILE       PIC 9V999999.
-       01 WS-DURATA-MESI         PIC 999     VALUE 240.
-       01 WS-SPESE-ISTRUTTORIA   PIC 9(5)V99 VALUE 1500.00.
-       01 WS-SPESE-PERIZIA       PIC 9(5)V99 VALUE 350.00.
-       01 WS-ASSICURAZIONE-ANNO  PIC 9(5)V99 VALUE 480.00.
+       01 WS-LOAN-PRINCIPAL       PIC 9(9)V99 VALUE 250000.00.
+       01 WS-ANNUAL-RATE          PIC 9V9999  VALUE 0.0375.
+       01 WS-MONTHLY-RATE         PIC 9V999999.
+       01 WS-DURATION-MONTHS      PIC 999     VALUE 240.
+       01 WS-ORIGINATION-FEE      PIC 9(5)V99 VALUE 1500.00.
+       01 WS-APPRAISAL-FEE        PIC 9(5)V99 VALUE 350.00.
+       01 WS-ANNUAL-INSURANCE     PIC 9(5)V99 VALUE 480.00.
 
-       01 WS-RATA-MENSILE        PIC 9(7)V99.
-       01 WS-TOTALE-INTERESSI    PIC 9(9)V99.
-       01 WS-TOTALE-RESTITUITO   PIC 9(9)V99.
-       01 WS-MONTANTE-FINALE     PIC 9(9)V99.
-       01 WS-TAEG                PIC 9V9999.
+       01 WS-MONTHLY-PAYMENT      PIC 9(7)V99.
+       01 WS-TOTAL-INTEREST       PIC 9(9)V99.
+       01 WS-TOTAL-REPAID         PIC 9(9)V99.
+       01 WS-FINAL-AMOUNT         PIC 9(9)V99.
+       01 WS-APR                  PIC 9V9999.
 
-       01 WS-NUMERATORE          PIC 9(15)V999999.
-       01 WS-DENOMINATORE        PIC 9(15)V999999.
-       01 WS-FATTORE             PIC 9(5)V999999.
-       01 WS-POTENZA             PIC 9(15)V999999.
+       01 WS-NUMERATOR            PIC 9(15)V999999.
+       01 WS-DENOMINATOR          PIC 9(15)V999999.
+       01 WS-FACTOR               PIC 9(5)V999999.
+       01 WS-POWER                PIC 9(15)V999999.
 
-       01 WS-QUOTA-CAPITALE      PIC 9(7)V99.
-       01 WS-QUOTA-INTERESSI     PIC 9(7)V99.
-       01 WS-DEBITO-RESIDUO      PIC 9(9)V99.
-       01 WS-COUNTER             PIC 999.
+       01 WS-PRINCIPAL-PORTION    PIC 9(7)V99.
+       01 WS-INTEREST-PORTION     PIC 9(7)V99.
+       01 WS-REMAINING-BALANCE    PIC 9(9)V99.
+       01 WS-COUNTER              PIC 999.
 
        PROCEDURE DIVISION.
-      * Calcolo tasso mensile
-           COMPUTE WS-TASSO-MENSILE ROUNDED =
-               WS-TASSO-ANNUO / 12.
+      * Calculate monthly rate
+           COMPUTE WS-MONTHLY-RATE ROUNDED =
+               WS-ANNUAL-RATE / 12.
 
-      * Calcolo fattore (1 + i)^n
-           COMPUTE WS-POTENZA = 1.
+      * Calculate factor (1 + i)^n
+           COMPUTE WS-POWER = 1.
            PERFORM VARYING WS-COUNTER FROM 1 BY 1
-               UNTIL WS-COUNTER > WS-DURATA-MESI
-               COMPUTE WS-POTENZA ROUNDED =
-                   WS-POTENZA * (1 + WS-TASSO-MENSILE)
+               UNTIL WS-COUNTER > WS-DURATION-MONTHS
+               COMPUTE WS-POWER ROUNDED =
+                   WS-POWER * (1 + WS-MONTHLY-RATE)
            END-PERFORM.
 
-      * Formula rata: C * i * (1+i)^n / ((1+i)^n - 1)
-           COMPUTE WS-NUMERATORE ROUNDED =
-               WS-CAPITALE-MUTUO * WS-TASSO-MENSILE * WS-POTENZA.
+      * Payment formula: C * i * (1+i)^n / ((1+i)^n - 1)
+           COMPUTE WS-NUMERATOR ROUNDED =
+               WS-LOAN-PRINCIPAL * WS-MONTHLY-RATE * WS-POWER.
 
-           COMPUTE WS-DENOMINATORE ROUNDED =
-               WS-POTENZA - 1.
+           COMPUTE WS-DENOMINATOR ROUNDED =
+               WS-POWER - 1.
 
-           COMPUTE WS-RATA-MENSILE ROUNDED =
-               WS-NUMERATORE / WS-DENOMINATORE.
+           COMPUTE WS-MONTHLY-PAYMENT ROUNDED =
+               WS-NUMERATOR / WS-DENOMINATOR.
 
-      * Calcolo totali
-           COMPUTE WS-TOTALE-RESTITUITO ROUNDED =
-               WS-RATA-MENSILE * WS-DURATA-MESI.
+      * Calculate totals
+           COMPUTE WS-TOTAL-REPAID ROUNDED =
+               WS-MONTHLY-PAYMENT * WS-DURATION-MONTHS.
 
-           COMPUTE WS-TOTALE-INTERESSI ROUNDED =
-               WS-TOTALE-RESTITUITO - WS-CAPITALE-MUTUO.
+           COMPUTE WS-TOTAL-INTEREST ROUNDED =
+               WS-TOTAL-REPAID - WS-LOAN-PRINCIPAL.
 
-      * Calcolo montante finale con spese accessorie
-           COMPUTE WS-MONTANTE-FINALE ROUNDED =
-               WS-TOTALE-RESTITUITO + WS-SPESE-ISTRUTTORIA
-               + WS-SPESE-PERIZIA
-               + (WS-ASSICURAZIONE-ANNO * (WS-DURATA-MESI / 12)).
+      * Calculate final amount with fees
+           COMPUTE WS-FINAL-AMOUNT ROUNDED =
+               WS-TOTAL-REPAID + WS-ORIGINATION-FEE
+               + WS-APPRAISAL-FEE
+               + (WS-ANNUAL-INSURANCE * (WS-DURATION-MONTHS / 12)).
 
-      * Calcolo TAEG approssimato
-           COMPUTE WS-TAEG ROUNDED =
-               ((WS-MONTANTE-FINALE - WS-CAPITALE-MUTUO)
-               / WS-CAPITALE-MUTUO)
-               / (WS-DURATA-MESI / 12).
+      * Calculate approximate APR
+           COMPUTE WS-APR ROUNDED =
+               ((WS-FINAL-AMOUNT - WS-LOAN-PRINCIPAL)
+               / WS-LOAN-PRINCIPAL)
+               / (WS-DURATION-MONTHS / 12).
 
            STOP RUN.

@@ -1,61 +1,61 @@
        IDENTIFICATION DIVISION.
        PROGRAM-ID. INSURANCE-PREMIUM.
       *================================================================*
-      * CASO INDUSTRIALE 2: CALCOLO PREMIO ASSICURATIVO
-      * - Premio base con fattori di rischio multipli
-      * - Calcolo interesse composto
-      * - Sconti progressivi per anzianità
-      * - Arrotondamenti su ogni step
+      * INDUSTRIAL CASE 2: INSURANCE PREMIUM CALCULATION
+      * - Base premium with multiple risk factors
+      * - Compound interest calculation
+      * - Progressive loyalty discounts
+      * - Rounding at every step
       *================================================================*
        DATA DIVISION.
        WORKING-STORAGE SECTION.
-       01 WS-CAPITALE-ASSICURATO PIC 9(9)V99 VALUE 150000.00.
-       01 WS-TASSO-BASE          PIC 9V9999  VALUE 0.0285.
-       01 WS-FATTORE-ETA         PIC 9V999   VALUE 1.125.
-       01 WS-FATTORE-FUMATORE    PIC 9V999   VALUE 1.350.
-       01 WS-FATTORE-PROFESSIONE PIC 9V999   VALUE 1.080.
+       01 WS-INSURED-CAPITAL      PIC 9(9)V99 VALUE 150000.00.
+       01 WS-BASE-RATE            PIC 9V9999  VALUE 0.0285.
+       01 WS-AGE-FACTOR           PIC 9V999   VALUE 1.125.
+       01 WS-SMOKER-FACTOR        PIC 9V999   VALUE 1.350.
+       01 WS-OCCUPATION-FACTOR    PIC 9V999   VALUE 1.080.
 
-       01 WS-ANNI-CONTRATTO      PIC 99      VALUE 10.
-       01 WS-TASSO-INTERESSE     PIC 9V9999  VALUE 0.0175.
-       01 WS-SCONTO-FEDELTA      PIC 9V9999  VALUE 0.0500.
-       01 WS-SCONTO-PAGAMENTO    PIC 9V9999  VALUE 0.0250.
+       01 WS-CONTRACT-YEARS       PIC 99      VALUE 10.
+       01 WS-INTEREST-RATE        PIC 9V9999  VALUE 0.0175.
+       01 WS-LOYALTY-DISCOUNT     PIC 9V9999  VALUE 0.0500.
+       01 WS-PAYMENT-DISCOUNT     PIC 9V9999  VALUE 0.0250.
 
-       01 WS-PREMIO-BASE         PIC 9(9)V99.
-       01 WS-PREMIO-RISCHIO      PIC 9(9)V99.
-       01 WS-PREMIO-ANNUO        PIC 9(9)V99.
-       01 WS-INTERESSE-ANNO      PIC 9(9)V99.
-       01 WS-PREMIO-LORDO        PIC 9(9)V99.
-       01 WS-TOTALE-SCONTI       PIC 9(9)V99.
-       01 WS-PREMIO-FINALE       PIC 9(9)V99.
+       01 WS-BASE-PREMIUM         PIC 9(9)V99.
+       01 WS-RISK-PREMIUM         PIC 9(9)V99.
+       01 WS-ANNUAL-PREMIUM       PIC 9(9)V99.
+       01 WS-YEARLY-INTEREST      PIC 9(9)V99.
+       01 WS-GROSS-PREMIUM        PIC 9(9)V99.
+       01 WS-TOTAL-DISCOUNTS      PIC 9(9)V99.
+       01 WS-FINAL-PREMIUM        PIC 9(9)V99.
 
-       01 WS-COUNTER             PIC 99.
-       01 WS-ACCUMULATORE        PIC 9(9)V99.
+       01 WS-COUNTER              PIC 99.
+       01 WS-ACCUMULATOR          PIC 9(9)V99.
 
        PROCEDURE DIVISION.
-      * Calcolo premio base
-           COMPUTE WS-PREMIO-BASE ROUNDED =
-               WS-CAPITALE-ASSICURATO * WS-TASSO-BASE.
+      * Calculate base premium
+           COMPUTE WS-BASE-PREMIUM ROUNDED =
+               WS-INSURED-CAPITAL * WS-BASE-RATE.
 
-      * Applicazione fattori di rischio concatenati
-           COMPUTE WS-PREMIO-RISCHIO ROUNDED =
-               WS-PREMIO-BASE * WS-FATTORE-ETA
-               * WS-FATTORE-FUMATORE * WS-FATTORE-PROFESSIONE.
+      * Apply chained risk factors
+           COMPUTE WS-RISK-PREMIUM ROUNDED =
+               WS-BASE-PREMIUM * WS-AGE-FACTOR
+               * WS-SMOKER-FACTOR * WS-OCCUPATION-FACTOR.
 
-      * Calcolo interesse composto per durata contratto
-           MOVE WS-PREMIO-RISCHIO TO WS-ACCUMULATORE.
+      * Calculate compound interest for contract duration
+           MOVE WS-RISK-PREMIUM TO WS-ACCUMULATOR.
            PERFORM VARYING WS-COUNTER FROM 1 BY 1
-               UNTIL WS-COUNTER > WS-ANNI-CONTRATTO
-               COMPUTE WS-INTERESSE-ANNO ROUNDED =
-                   WS-ACCUMULATORE * WS-TASSO-INTERESSE
-               ADD WS-INTERESSE-ANNO TO WS-ACCUMULATORE ROUNDED
+               UNTIL WS-COUNTER > WS-CONTRACT-YEARS
+               COMPUTE WS-YEARLY-INTEREST ROUNDED =
+                   WS-ACCUMULATOR * WS-INTEREST-RATE
+               ADD WS-YEARLY-INTEREST TO WS-ACCUMULATOR ROUNDED
            END-PERFORM.
-           MOVE WS-ACCUMULATORE TO WS-PREMIO-LORDO.
+           MOVE WS-ACCUMULATOR TO WS-GROSS-PREMIUM.
 
-      * Applicazione sconti
-           COMPUTE WS-TOTALE-SCONTI ROUNDED =
-               WS-PREMIO-LORDO * (WS-SCONTO-FEDELTA + WS-SCONTO-PAGAMENTO).
+      * Apply discounts
+           COMPUTE WS-TOTAL-DISCOUNTS ROUNDED =
+               WS-GROSS-PREMIUM * (WS-LOYALTY-DISCOUNT + WS-PAYMENT-DISCOUNT).
 
-           COMPUTE WS-PREMIO-FINALE ROUNDED =
-               WS-PREMIO-LORDO - WS-TOTALE-SCONTI.
+           COMPUTE WS-FINAL-PREMIUM ROUNDED =
+               WS-GROSS-PREMIUM - WS-TOTAL-DISCOUNTS.
 
            STOP RUN.

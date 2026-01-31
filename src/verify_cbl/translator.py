@@ -579,14 +579,19 @@ class ProcedureDivisionParser:
             para_match = self.PARAGRAPH_PATTERN.match(stripped)
             # Exclude COBOL keywords that might look like paragraph names
             # Check for keyword followed by space (not just prefix, to allow DISPLAY-RESULTS, etc.)
+            # Also check for standalone keywords like ELSE and END-IF that end with period
             statement_keywords = [
-                "IF ", "ELSE ", "END-", "PERFORM ", "MOVE ", "COMPUTE ",
+                "IF ", "PERFORM ", "MOVE ", "COMPUTE ",
                 "ADD ", "SUBTRACT ", "MULTIPLY ", "DIVIDE ", "DISPLAY ",
                 "ACCEPT ", "READ ", "WRITE ", "EVALUATE ", "WHEN ", "GO ", "STOP "
             ]
-            is_keyword_statement = any(
-                stripped.upper().startswith(kw)
-                for kw in statement_keywords
+            # Keywords that can appear alone (with just a period)
+            standalone_keywords = ["ELSE", "END-IF", "END-EVALUATE", "END-PERFORM"]
+            stripped_upper = stripped.upper().rstrip(".")
+            is_keyword_statement = (
+                any(stripped.upper().startswith(kw) for kw in statement_keywords) or
+                any(stripped.upper().startswith("END-") for _ in [1]) or  # All END-* are control flow
+                stripped_upper in standalone_keywords
             )
             if para_match and not is_keyword_statement:
                 # Save any pending statement
@@ -938,6 +943,7 @@ Java statement:"""
         self.scanner = DataDivisionScanner()
         self.parser = ProcedureDivisionParser()
         self.generator = JavaCodeGenerator()
+        self.classifier = StatementClassifier()  # For re-classifying statements
 
         # Migration agent for math statements
         self.math_agent = MigrationAgent(
@@ -1046,9 +1052,10 @@ Java statement:"""
         for para in paragraphs:
             java_code = self._translate_paragraph(para, ctx, result)
             translated_paragraphs.append((para.name, java_code))
-            # Only count math statements (COMPUTE, ADD, etc.) for verification rate
-            # Non-math statements (STOP RUN, IF, MOVE) are not Z3-verified
-            result.statements_total += sum(1 for s in para.statements if s.is_verified_math)
+
+        # Count total statements from translated blocks (not from source statements)
+        # This properly counts nested COMPUTEs inside IF-ELSE and PERFORM VARYING
+        result.statements_total = len(result.blocks)
 
         # Step 5: Generate Java class
         if self.verbose:
@@ -1392,13 +1399,497 @@ Java statement:"""
                 print(f"      [Fuzzing parse error: {e}]")
             return False
 
+    def _translate_if_with_compute(
+        self,
+        stmt: CobolStatement,
+        ctx: TranslationContext,
+        result: TranslationResult,
+    ) -> str:
+        """Translate an IF-ELSE-END-IF block that contains COMPUTE statements.
+
+        Extracts the COMPUTE statements and Z3 verifies them individually,
+        then wraps them in proper Java if-else structure.
+
+        Args:
+            stmt: The IF statement containing the full IF-ELSE-END-IF block.
+            ctx: Translation context.
+            result: Translation result for tracking.
+
+        Returns:
+            Java if-else code with verified COMPUTE statements.
+        """
+        text = stmt.text
+        text_upper = text.upper()
+
+        # Pattern to extract: IF condition COMPUTE ... [ELSE COMPUTE ...] END-IF
+        # First, extract the condition
+        if_match = re.match(
+            r"IF\s+(.+?)\s+COMPUTE\s+",
+            text,
+            re.IGNORECASE | re.DOTALL
+        )
+        if not if_match:
+            # Can't parse, fall back to LLM
+            return self._translate_batch_llm([stmt], ctx, result)
+
+        condition = if_match.group(1).strip()
+
+        # Find if there's an ELSE clause
+        else_pos = text_upper.find(" ELSE ")
+        end_if_pos = text_upper.find("END-IF")
+
+        if else_pos > 0:
+            # Has ELSE clause - split into then_part and else_part
+            then_part = text[if_match.end()-8:else_pos]  # -8 for "COMPUTE "
+            else_part = text[else_pos+6:end_if_pos] if end_if_pos > 0 else text[else_pos+6:]
+
+            # Extract COMPUTE from then_part
+            then_compute_match = re.search(
+                r"COMPUTE\s+(.+)",
+                then_part,
+                re.IGNORECASE | re.DOTALL
+            )
+
+            # Extract COMPUTE from else_part
+            else_compute_match = re.search(
+                r"COMPUTE\s+(.+)",
+                else_part,
+                re.IGNORECASE | re.DOTALL
+            )
+
+            if then_compute_match and else_compute_match:
+                then_compute = "COMPUTE " + then_compute_match.group(1).strip().rstrip(".")
+                else_compute = "COMPUTE " + else_compute_match.group(1).strip().rstrip(".")
+
+                # Add periods if missing
+                if not then_compute.endswith("."):
+                    then_compute += "."
+                if not else_compute.endswith("."):
+                    else_compute += "."
+
+                # Create statement objects for the COMPUTEs
+                then_stmt = CobolStatement(
+                    type=StatementType.COMPUTE,
+                    text=then_compute,
+                    line_number=stmt.line_number,
+                    is_mathematical=True,
+                    variables_used=self.classifier._extract_variables(then_compute),
+                    target_variable=self.classifier._extract_target(then_compute),
+                )
+
+                else_stmt = CobolStatement(
+                    type=StatementType.COMPUTE,
+                    text=else_compute,
+                    line_number=stmt.line_number,
+                    is_mathematical=True,
+                    variables_used=self.classifier._extract_variables(else_compute),
+                    target_variable=self.classifier._extract_target(else_compute),
+                )
+
+                # Translate both COMPUTEs with Z3 verification
+                then_java = self._translate_math_statement(then_stmt, ctx, result)
+                else_java = self._translate_math_statement(else_stmt, ctx, result)
+
+                # Generate Java condition
+                java_condition = self._translate_condition(condition, ctx)
+
+                # Build the if-else block
+                # Remove the "// VERIFIED:" comment from the java code for embedding
+                then_code = re.sub(r"^//.*\n", "", then_java)
+                else_code = re.sub(r"^//.*\n", "", else_java)
+
+                java_code = f"""// IF-ELSE block translated with Z3 verification
+// COBOL: {stmt.text[:80]}{'...' if len(stmt.text) > 80 else ''}
+if ({java_condition}) {{
+    {then_code}
+}} else {{
+    {else_code}
+}}"""
+                return java_code
+
+        # No ELSE clause - just IF...END-IF with COMPUTE
+        else:
+            then_part = text[if_match.end()-8:end_if_pos] if end_if_pos > 0 else text[if_match.end()-8:]
+
+            then_compute_match = re.search(
+                r"COMPUTE\s+(.+)",
+                then_part,
+                re.IGNORECASE | re.DOTALL
+            )
+
+            if then_compute_match:
+                then_compute = "COMPUTE " + then_compute_match.group(1).strip().rstrip(".")
+                if not then_compute.endswith("."):
+                    then_compute += "."
+
+                then_stmt = CobolStatement(
+                    type=StatementType.COMPUTE,
+                    text=then_compute,
+                    line_number=stmt.line_number,
+                    is_mathematical=True,
+                    variables_used=self.classifier._extract_variables(then_compute),
+                    target_variable=self.classifier._extract_target(then_compute),
+                )
+
+                then_java = self._translate_math_statement(then_stmt, ctx, result)
+                java_condition = self._translate_condition(condition, ctx)
+
+                then_code = re.sub(r"^//.*\n", "", then_java)
+
+                java_code = f"""// IF block translated with Z3 verification
+// COBOL: {stmt.text[:80]}{'...' if len(stmt.text) > 80 else ''}
+if ({java_condition}) {{
+    {then_code}
+}}"""
+                return java_code
+
+        # Fall back to LLM
+        return self._translate_batch_llm([stmt], ctx, result)
+
+    def _translate_perform_varying(
+        self,
+        stmt: CobolStatement,
+        ctx: TranslationContext,
+        result: TranslationResult,
+    ) -> str:
+        """Translate a PERFORM VARYING loop with embedded math statements.
+
+        Handles COBOL loops like:
+            PERFORM VARYING WS-COUNTER FROM 1 BY 1 UNTIL WS-COUNTER > WS-LIMIT
+                COMPUTE WS-X = WS-X * WS-FACTOR
+                ADD WS-Y TO WS-Z ROUNDED
+            END-PERFORM.
+
+        Args:
+            stmt: The PERFORM statement.
+            ctx: Translation context.
+            result: Translation result for tracking.
+
+        Returns:
+            Java for-loop with verified math statements.
+        """
+        text = stmt.text
+        text_upper = text.upper()
+
+        # Extract loop parameters: PERFORM VARYING <counter> FROM <start> BY <step> UNTIL <condition>
+        loop_match = re.match(
+            r"PERFORM\s+VARYING\s+(\S+)\s+FROM\s+(\S+)\s+BY\s+(\S+)\s+UNTIL\s+(.+?)(?:COMPUTE|ADD|SUBTRACT|MULTIPLY|DIVIDE)",
+            text,
+            re.IGNORECASE | re.DOTALL
+        )
+
+        if not loop_match:
+            # Can't parse, fall back to LLM
+            return self._translate_batch_llm([stmt], ctx, result)
+
+        counter_var = loop_match.group(1).strip()
+        start_val = loop_match.group(2).strip()
+        step_val = loop_match.group(3).strip()
+        until_condition = loop_match.group(4).strip()
+
+        # Convert COBOL names to Java
+        counter_java = ctx.name_mapper.to_java(counter_var)
+        start_java = self._translate_value(start_val, ctx)
+        step_java = self._translate_value(step_val, ctx)
+
+        # Parse the UNTIL condition (e.g., "WS-COUNTER > WS-LIMIT")
+        # Convert ">" to "<=" for the for-loop condition
+        cond_match = re.match(r"(\S+)\s*>\s*(\S+)", until_condition, re.IGNORECASE)
+        if cond_match:
+            limit_var = cond_match.group(2).strip()
+            limit_java = self._translate_value(limit_var, ctx)
+            loop_condition = f"this.{counter_java}.compareTo({limit_java}) <= 0"
+        else:
+            # Try other condition patterns
+            cond_match = re.match(r"(\S+)\s*>=\s*(\S+)", until_condition, re.IGNORECASE)
+            if cond_match:
+                limit_var = cond_match.group(2).strip()
+                limit_java = self._translate_value(limit_var, ctx)
+                loop_condition = f"this.{counter_java}.compareTo({limit_java}) < 0"
+            else:
+                # Can't parse condition, fall back to LLM
+                return self._translate_batch_llm([stmt], ctx, result)
+
+        # Extract the loop body - everything between UNTIL condition and END-PERFORM
+        end_perform_pos = text_upper.find("END-PERFORM")
+        if end_perform_pos < 0:
+            return self._translate_batch_llm([stmt], ctx, result)
+
+        # Find where the loop body starts (after UNTIL condition)
+        body_start = loop_match.end() - 7  # -7 for "COMPUTE" etc that was captured
+        loop_body = text[body_start:end_perform_pos].strip()
+
+        # Parse individual statements in the loop body
+        body_statements = self._parse_loop_body(loop_body)
+
+        # Translate each statement in the body
+        translated_body_lines = []
+        for body_stmt_text in body_statements:
+            body_stmt_text = body_stmt_text.strip()
+            if not body_stmt_text:
+                continue
+
+            # Classify the statement
+            body_stmt = self.classifier.classify(body_stmt_text, stmt.line_number)
+
+            if body_stmt.is_verified_math:
+                # COMPUTE, ADD, SUBTRACT, etc.
+                body_java = self._translate_math_statement(body_stmt, ctx, result)
+                # Remove the "// VERIFIED:" comment for embedding in loop
+                body_java = re.sub(r"^//.*\n", "", body_java)
+                translated_body_lines.append(f"        {body_java}")
+            else:
+                # Other statements (MOVE, etc.)
+                result.statements_llm += 1
+                translated_body_lines.append(f"        // {body_stmt_text}")
+
+        translated_body = "\n".join(translated_body_lines)
+
+        # Generate the for-loop
+        java_code = f"""// PERFORM VARYING loop translated with Z3 verification
+// COBOL: {stmt.text[:80]}{'...' if len(stmt.text) > 80 else ''}
+for (this.{counter_java} = {start_java}; {loop_condition}; this.{counter_java} = this.{counter_java}.add({step_java})) {{
+{translated_body}
+}}"""
+        return java_code
+
+    def _parse_loop_body(self, body: str) -> list[str]:
+        """Parse the body of a PERFORM loop into individual statements.
+
+        Args:
+            body: The loop body text.
+
+        Returns:
+            List of statement texts.
+        """
+        statements = []
+        current_stmt = []
+
+        # Split by keywords that start new statements
+        keywords = ["COMPUTE", "ADD", "SUBTRACT", "MULTIPLY", "DIVIDE", "MOVE"]
+
+        body_upper = body.upper()
+        positions = []
+
+        for kw in keywords:
+            idx = 0
+            while True:
+                pos = body_upper.find(kw, idx)
+                if pos < 0:
+                    break
+                # Make sure it's a word boundary
+                if pos == 0 or not body_upper[pos-1].isalpha():
+                    positions.append(pos)
+                idx = pos + 1
+
+        positions.sort()
+
+        if not positions:
+            return [body] if body.strip() else []
+
+        # Extract statements based on positions
+        for i, pos in enumerate(positions):
+            end_pos = positions[i + 1] if i + 1 < len(positions) else len(body)
+            stmt_text = body[pos:end_pos].strip()
+            if stmt_text:
+                # Add period if missing
+                if not stmt_text.endswith("."):
+                    stmt_text += "."
+                statements.append(stmt_text)
+
+        return statements
+
+    def _translate_value(self, value: str, ctx: TranslationContext) -> str:
+        """Translate a COBOL value to Java.
+
+        Handles:
+        - Variable names (WS-X -> this.x)
+        - Numeric literals (1, 0.05)
+        """
+        value = value.strip()
+
+        # Check if it's a variable
+        java_name = ctx.name_mapper.to_java(value)
+        if java_name != value.lower().replace("-", ""):
+            # It was found in the mapper
+            return f"this.{java_name}"
+
+        # Check if it looks like a COBOL variable (starts with letter, has hyphens)
+        if re.match(r"^[A-Z][A-Z0-9\-]*$", value, re.IGNORECASE) and "-" in value:
+            java_name = ctx.name_mapper.to_java(value)
+            return f"this.{java_name}"
+
+        # Otherwise, treat as a literal
+        if "." in value:
+            return f'new BigDecimal("{value}")'
+        else:
+            return f'new BigDecimal("{value}")'
+
+    def _translate_condition(self, condition: str, ctx: TranslationContext) -> str:
+        """Translate a COBOL condition to Java.
+
+        Args:
+            condition: COBOL condition expression.
+            ctx: Translation context.
+
+        Returns:
+            Java condition expression.
+        """
+        # Replace variable names with Java equivalents
+        result = condition
+
+        # Common COBOL comparison operators
+        operators = [
+            (r"\bGREATER\s+THAN\b", ">"),
+            (r"\bLESS\s+THAN\b", "<"),
+            (r"\bEQUAL\s+TO\b", "=="),
+            (r"\bNOT\s+EQUAL\s+TO\b", "!="),
+            (r"\bNOT\s+EQUAL\b", "!="),
+            (r"\bGREATER\s+OR\s+EQUAL\b", ">="),
+            (r"\bLESS\s+OR\s+EQUAL\b", "<="),
+            (r"\bNOT\s*>\b", "<="),
+            (r"\bNOT\s*<\b", ">="),
+            (r"\s*>\s*=\s*", " >= "),
+            (r"\s*<\s*=\s*", " <= "),
+        ]
+
+        for pattern, replacement in operators:
+            result = re.sub(pattern, replacement, result, flags=re.IGNORECASE)
+
+        # Replace COBOL variable names with Java names
+        for java_name in ctx.name_mapper.get_all_java_names():
+            cobol_name = ctx.name_mapper.to_cobol(java_name)
+            if cobol_name:
+                result = re.sub(
+                    rf"\b{re.escape(cobol_name)}\b",
+                    f"this.{java_name}",
+                    result,
+                    flags=re.IGNORECASE
+                )
+
+        # For BigDecimal comparisons, convert simple operators to compareTo
+        # Pattern: this.var > value or this.var > this.other
+        result = re.sub(
+            r"(this\.\w+)\s*>\s*([^\s]+)",
+            r"\1.compareTo(\2) > 0",
+            result
+        )
+        result = re.sub(
+            r"(this\.\w+)\s*<\s*([^\s]+)",
+            r"\1.compareTo(\2) < 0",
+            result
+        )
+        result = re.sub(
+            r"(this\.\w+)\s*>=\s*([^\s]+)",
+            r"\1.compareTo(\2) >= 0",
+            result
+        )
+        result = re.sub(
+            r"(this\.\w+)\s*<=\s*([^\s]+)",
+            r"\1.compareTo(\2) <= 0",
+            result
+        )
+        result = re.sub(
+            r"(this\.\w+)\s*==\s*([^\s]+)",
+            r"\1.compareTo(\2) == 0",
+            result
+        )
+        result = re.sub(
+            r"(this\.\w+)\s*!=\s*([^\s]+)",
+            r"\1.compareTo(\2) != 0",
+            result
+        )
+
+        return result
+
     def _translate_batch_llm(
         self,
         statements: list[CobolStatement],
         ctx: TranslationContext,
         result: TranslationResult,
     ) -> str:
-        """Translate a batch of non-math statements using LLM."""
+        """Translate a batch of non-math statements.
+
+        Processes each statement individually to handle special cases like
+        IF-ELSE with COMPUTE, PERFORM VARYING, and MOVE statements.
+        """
+        if not statements:
+            return ""
+
+        java_lines = []
+        remaining_statements = []
+
+        for stmt in statements:
+            stmt_upper = stmt.text.upper()
+
+            # Check for IF statements that contain COMPUTE
+            if stmt.type == StatementType.IF and "COMPUTE" in stmt_upper:
+                if remaining_statements:
+                    java_lines.append(self._translate_generic_llm(remaining_statements, ctx, result))
+                    remaining_statements = []
+                java_lines.append(self._translate_if_with_compute(stmt, ctx, result))
+
+            # Check for PERFORM VARYING with math statements
+            elif stmt.type == StatementType.PERFORM and "VARYING" in stmt_upper:
+                if any(kw in stmt_upper for kw in ["COMPUTE", "ADD", "SUBTRACT", "MULTIPLY", "DIVIDE"]):
+                    if remaining_statements:
+                        java_lines.append(self._translate_generic_llm(remaining_statements, ctx, result))
+                        remaining_statements = []
+                    java_lines.append(self._translate_perform_varying(stmt, ctx, result))
+                else:
+                    remaining_statements.append(stmt)
+
+            # Check for MOVE statements - translate directly
+            elif stmt.type == StatementType.MOVE:
+                if remaining_statements:
+                    java_lines.append(self._translate_generic_llm(remaining_statements, ctx, result))
+                    remaining_statements = []
+                java_lines.append(self._translate_move(stmt, ctx, result))
+
+            else:
+                remaining_statements.append(stmt)
+
+        # Handle any remaining statements
+        if remaining_statements:
+            java_lines.append(self._translate_generic_llm(remaining_statements, ctx, result))
+
+        return "\n".join(java_lines)
+
+    def _translate_move(
+        self,
+        stmt: CobolStatement,
+        ctx: TranslationContext,
+        result: TranslationResult,
+    ) -> str:
+        """Translate a COBOL MOVE statement to Java.
+
+        MOVE source TO target becomes: this.target = this.source;
+        """
+        text = stmt.text.strip().rstrip(".")
+
+        # Parse MOVE pattern: MOVE source TO target
+        match = re.match(r"MOVE\s+(\S+)\s+TO\s+(\S+)", text, re.IGNORECASE)
+        if match:
+            source = match.group(1).strip()
+            target = match.group(2).strip()
+
+            source_java = self._translate_value(source, ctx)
+            target_java = ctx.name_mapper.to_java(target)
+
+            java_code = f"this.{target_java} = {source_java};"
+            return f"// {text}.\n{java_code}"
+
+        # Fallback to comment
+        result.statements_llm += 1
+        return f"// {text}. // TODO: Manual translation needed"
+
+    def _translate_generic_llm(
+        self,
+        statements: list[CobolStatement],
+        ctx: TranslationContext,
+        result: TranslationResult,
+    ) -> str:
+        """Translate remaining non-special statements using LLM."""
         if not statements:
             return ""
 

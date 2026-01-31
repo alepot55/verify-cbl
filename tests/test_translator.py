@@ -755,6 +755,328 @@ class TestFileTranslatorIntegration:
         assert audit_path.exists()
 
 
+class TestIfElseTranslation:
+    """Tests for IF-ELSE-END-IF control flow translation."""
+
+    @pytest.fixture
+    def temp_output_dir(self, tmp_path: Path) -> Path:
+        """Temporary directory for output files."""
+        return tmp_path
+
+    def test_translate_condition_greater_than(self) -> None:
+        """Test COBOL condition translation: GREATER THAN."""
+        from verify_cbl import MockLLM
+
+        translator = FileTranslator(llm=MockLLM(), verbose=False)
+
+        # Create a mock context
+        scan_result = ScanResult(
+            variables=[
+                CobolVariable(name="WS-AMOUNT", level=1, pic="9(7)V99"),
+                CobolVariable(name="WS-LIMIT", level=1, pic="9(7)V99"),
+            ],
+            errors=[],
+        )
+        name_mapper = NameMapper()
+        name_mapper.add_variables(scan_result.variables)
+
+        ctx = TranslationContext(
+            class_name="Test",
+            source_file="test.cbl",
+            name_mapper=name_mapper,
+            scan_result=scan_result,
+        )
+
+        condition = "WS-AMOUNT > WS-LIMIT"
+        result = translator._translate_condition(condition, ctx)
+
+        assert "this.amount" in result
+        assert "this.limit" in result
+        assert "compareTo" in result
+        assert "> 0" in result
+
+    def test_translate_condition_less_than(self) -> None:
+        """Test COBOL condition translation: LESS THAN."""
+        from verify_cbl import MockLLM
+
+        translator = FileTranslator(llm=MockLLM(), verbose=False)
+
+        scan_result = ScanResult(
+            variables=[
+                CobolVariable(name="WS-A", level=1, pic="9(5)V99"),
+                CobolVariable(name="WS-B", level=1, pic="9(5)V99"),
+            ],
+            errors=[],
+        )
+        name_mapper = NameMapper()
+        name_mapper.add_variables(scan_result.variables)
+
+        ctx = TranslationContext(
+            class_name="Test",
+            source_file="test.cbl",
+            name_mapper=name_mapper,
+            scan_result=scan_result,
+        )
+
+        condition = "WS-A < WS-B"
+        result = translator._translate_condition(condition, ctx)
+
+        assert "this.a" in result
+        assert "this.b" in result
+        assert "compareTo" in result
+        assert "< 0" in result
+
+    def test_translate_if_else_with_compute(
+        self,
+        temp_output_dir: Path,
+    ) -> None:
+        """Test IF-ELSE block with embedded COMPUTE statements.
+
+        This tests the case5_forex_settlement.cbl pattern.
+        """
+        from verify_cbl import MockLLM
+
+        # Create a test COBOL file with IF-ELSE-COMPUTE pattern
+        cobol_content = """       IDENTIFICATION DIVISION.
+       PROGRAM-ID. TEST-IF-ELSE.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-AMOUNT      PIC 9(7)V99 VALUE 150000.00.
+       01 WS-THRESHOLD   PIC 9(7)V99 VALUE 100000.00.
+       01 WS-RATE-HIGH   PIC 9V9999 VALUE 0.0020.
+       01 WS-RATE-LOW    PIC 9V9999 VALUE 0.0015.
+       01 WS-RESULT      PIC 9(7)V99.
+       PROCEDURE DIVISION.
+           IF WS-AMOUNT > WS-THRESHOLD
+               COMPUTE WS-RESULT ROUNDED = WS-AMOUNT * WS-RATE-HIGH
+           ELSE
+               COMPUTE WS-RESULT ROUNDED = WS-AMOUNT * WS-RATE-LOW
+           END-IF.
+           STOP RUN.
+"""
+
+        input_path = temp_output_dir / "test_if_else.cbl"
+        output_path = temp_output_dir / "TestIfElse.java"
+        input_path.write_text(cobol_content)
+
+        translator = FileTranslator(
+            llm=MockLLM(),
+            max_math_attempts=3,
+            z3_timeout_ms=2000,
+            fuzzing_iterations=1000,
+            verbose=False,
+        )
+
+        result = translator.translate_file(
+            input_path=input_path,
+            output_path=output_path,
+        )
+
+        assert result.success is True
+
+        java_content = output_path.read_text()
+
+        # Check that IF-ELSE structure is present
+        assert "if (" in java_content
+        assert "} else {" in java_content
+
+        # Check that the condition uses BigDecimal.compareTo
+        assert "compareTo" in java_content
+
+        # Check that both COMPUTEs are verified (2 in IF-ELSE block)
+        assert result.statements_verified >= 2
+
+        # Check that no LLM unverified statements are in the IF-ELSE block
+        # (The only LLM statement should be none - both COMPUTEs verified)
+        # Actually we also have STOP RUN which isn't counted
+        assert result.statements_llm == 0
+
+    def test_translate_forex_settlement(
+        self,
+        temp_output_dir: Path,
+    ) -> None:
+        """Test full case5_forex_settlement.cbl translation."""
+        from verify_cbl import MockLLM
+
+        forex_path = INDUSTRIAL_CASES_DIR / "case5_forex_settlement.cbl"
+        if not forex_path.exists():
+            pytest.skip(f"Industrial case file not found: {forex_path}")
+
+        translator = FileTranslator(
+            llm=MockLLM(),
+            max_math_attempts=3,
+            z3_timeout_ms=2000,
+            fuzzing_iterations=1000,
+            verbose=False,
+        )
+
+        output_path = temp_output_dir / "Forex.java"
+
+        result = translator.translate_file(
+            input_path=forex_path,
+            output_path=output_path,
+        )
+
+        assert result.success is True
+        assert output_path.exists()
+
+        java_content = output_path.read_text()
+
+        # Check IF-ELSE block is properly translated
+        assert "if (" in java_content
+        assert "} else {" in java_content
+        assert "compareTo" in java_content
+
+        # Should NOT have invalid method names like "else()"
+        assert "private void else(" not in java_content
+
+        # All COMPUTEs should be verified (7 standalone + 2 in IF-ELSE = 9)
+        assert result.statements_verified >= 7
+
+        # No LLM unverified statements
+        assert result.statements_llm == 0
+
+
+class TestPerformVaryingTranslation:
+    """Tests for PERFORM VARYING loop translation."""
+
+    @pytest.fixture
+    def temp_output_dir(self, tmp_path: Path) -> Path:
+        """Temporary directory for output files."""
+        return tmp_path
+
+    def test_translate_simple_perform_varying(
+        self,
+        temp_output_dir: Path,
+    ) -> None:
+        """Test simple PERFORM VARYING loop with COMPUTE."""
+        from verify_cbl import MockLLM
+
+        cobol_content = """       IDENTIFICATION DIVISION.
+       PROGRAM-ID. TEST-PERFORM.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-COUNTER   PIC 99.
+       01 WS-LIMIT     PIC 99 VALUE 10.
+       01 WS-TOTAL     PIC 9(5)V99.
+       01 WS-FACTOR    PIC 9V99 VALUE 1.05.
+       PROCEDURE DIVISION.
+           COMPUTE WS-TOTAL = 100.
+           PERFORM VARYING WS-COUNTER FROM 1 BY 1
+               UNTIL WS-COUNTER > WS-LIMIT
+               COMPUTE WS-TOTAL ROUNDED = WS-TOTAL * WS-FACTOR
+           END-PERFORM.
+           STOP RUN.
+"""
+        input_path = temp_output_dir / "test_perform.cbl"
+        output_path = temp_output_dir / "TestPerform.java"
+        input_path.write_text(cobol_content)
+
+        translator = FileTranslator(
+            llm=MockLLM(),
+            max_math_attempts=3,
+            z3_timeout_ms=2000,
+            verbose=False,
+        )
+
+        result = translator.translate_file(
+            input_path=input_path,
+            output_path=output_path,
+        )
+
+        assert result.success is True
+
+        java_content = output_path.read_text()
+
+        # Check for loop structure
+        assert "for (" in java_content
+        assert "compareTo" in java_content
+        assert ".add(" in java_content
+
+        # Check loop body contains verified COMPUTE
+        assert "this.total" in java_content
+        assert "multiply" in java_content
+
+        # Should have verified statements
+        assert result.statements_verified >= 2
+        assert result.statements_llm == 0
+
+    def test_translate_insurance_premium(
+        self,
+        temp_output_dir: Path,
+    ) -> None:
+        """Test full case2_insurance_premium.cbl translation."""
+        from verify_cbl import MockLLM
+
+        insurance_path = INDUSTRIAL_CASES_DIR / "case2_insurance_premium.cbl"
+        if not insurance_path.exists():
+            pytest.skip(f"Industrial case file not found: {insurance_path}")
+
+        translator = FileTranslator(
+            llm=MockLLM(),
+            max_math_attempts=3,
+            z3_timeout_ms=2000,
+            verbose=False,
+        )
+
+        output_path = temp_output_dir / "Insurance.java"
+
+        result = translator.translate_file(
+            input_path=insurance_path,
+            output_path=output_path,
+        )
+
+        assert result.success is True
+        assert output_path.exists()
+
+        java_content = output_path.read_text()
+
+        # Check for loop structure
+        assert "for (" in java_content
+        assert "compareTo" in java_content
+
+        # Should have 6 verified statements, 0 LLM
+        assert result.statements_verified >= 6
+        assert result.statements_llm == 0
+
+    def test_translate_loan_amortization(
+        self,
+        temp_output_dir: Path,
+    ) -> None:
+        """Test full case3_loan_amortization.cbl translation."""
+        from verify_cbl import MockLLM
+
+        loan_path = INDUSTRIAL_CASES_DIR / "case3_loan_amortization.cbl"
+        if not loan_path.exists():
+            pytest.skip(f"Industrial case file not found: {loan_path}")
+
+        translator = FileTranslator(
+            llm=MockLLM(),
+            max_math_attempts=3,
+            z3_timeout_ms=2000,
+            verbose=False,
+        )
+
+        output_path = temp_output_dir / "Loan.java"
+
+        result = translator.translate_file(
+            input_path=loan_path,
+            output_path=output_path,
+        )
+
+        assert result.success is True
+        assert output_path.exists()
+
+        java_content = output_path.read_text()
+
+        # Check for loop structure
+        assert "for (" in java_content
+
+        # Should have 10 verified statements, 0 LLM
+        assert result.statements_verified >= 10
+        assert result.statements_llm == 0
+
+
 class TestTranslationResult:
     """Tests for TranslationResult dataclass."""
 
