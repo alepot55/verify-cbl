@@ -34,6 +34,7 @@ from verify_cbl.parsers import (
     SymbolTable,
 )
 from verify_cbl.reporting import Severity, VerificationMethod, VerificationResult
+from verify_cbl.utils.naming import cobol_to_java_name
 
 # CLI app
 app = typer.Typer(
@@ -70,34 +71,6 @@ def main(
 ) -> None:
     """Formal verification engine for COBOL to Java migration."""
     pass
-
-
-def cobol_to_java_name(cobol_name: str) -> str:
-    """Convert COBOL variable name to Java camelCase.
-
-    Examples:
-        WS-GROSS-PAY -> grossPay
-        WS-TAX-AMOUNT -> taxAmount
-        AMOUNT -> amount
-    """
-    # Remove common prefixes
-    name = cobol_name.upper()
-    for prefix in ["WS-", "WK-", "W-"]:
-        if name.startswith(prefix):
-            name = name[len(prefix):]
-            break
-
-    # Convert to camelCase
-    parts = name.lower().split("-")
-    if not parts:
-        return cobol_name.lower()
-
-    # First part lowercase, rest title case
-    result = parts[0]
-    for part in parts[1:]:
-        result += part.title()
-
-    return result
 
 
 def parse_cobol_vars(vars_str: str, symbol_table: SymbolTable) -> None:

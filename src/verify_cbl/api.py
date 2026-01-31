@@ -33,6 +33,7 @@ from verify_cbl.parsers import (
     SymbolTable,
 )
 from verify_cbl.reporting import Severity, VerificationMethod
+from verify_cbl.utils.naming import cobol_to_java_name
 
 # Lazy import FastAPI to avoid import errors when not installed
 try:
@@ -161,22 +162,6 @@ class BatchResponse(BaseModel):
 # =============================================================================
 # Helper Functions
 # =============================================================================
-
-
-def cobol_to_java_name(cobol_name: str) -> str:
-    """Convert COBOL variable name to Java camelCase."""
-    name = cobol_name.upper()
-    for prefix in ["WS-", "WK-", "W-"]:
-        if name.startswith(prefix):
-            name = name[len(prefix):]
-            break
-    parts = name.lower().split("-")
-    if not parts:
-        return cobol_name.lower()
-    result = parts[0]
-    for part in parts[1:]:
-        result += part.title()
-    return result
 
 
 def parse_cobol_vars(vars_str: str, symbol_table: SymbolTable) -> None:

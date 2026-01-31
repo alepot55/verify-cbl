@@ -17,6 +17,8 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from verify_cbl.utils.naming import cobol_to_java_name
+
 
 @dataclass
 class JavaArithmeticStatement:
@@ -120,36 +122,7 @@ def java_to_cobol_name(java_name: str) -> str:
     return name
 
 
-def cobol_to_java_name(cobol_name: str) -> str:
-    """Convert COBOL WS-NAME-STYLE to Java camelCase.
-
-    Args:
-        cobol_name: COBOL variable name (e.g., WS-GROSS-PAY).
-
-    Returns:
-        Java-style name (e.g., grossPay).
-
-    Examples:
-        >>> cobol_to_java_name("WS-GROSS-PAY")
-        'grossPay'
-        >>> cobol_to_java_name("WS-NET-SALARY")
-        'netSalary'
-    """
-    # Remove WS- prefix
-    name = cobol_name.upper()
-    if name.startswith("WS-"):
-        name = name[3:]
-
-    # Split by dash and convert to camelCase
-    parts = name.split("-")
-    if not parts:
-        return cobol_name.lower()
-
-    result = parts[0].lower()
-    for part in parts[1:]:
-        result += part.capitalize()
-
-    return result
+# cobol_to_java_name is imported from verify_cbl.utils.naming
 
 
 class JavaStatementExtractor:
