@@ -1,0 +1,25 @@
+{
+  "original": {
+    "success": 20,
+    "timeout": 22,
+    "correct": 20,
+    "accuracy": 1.0,
+    "total_time_ms": 113669.68360499959
+  },
+  "optimized": {
+    "success": 42,
+    "timeout": 0,
+    "correct": 42,
+    "accuracy": 1.0,
+    "total_time_ms": 49065.90779799808,
+    "fuzzing_fallback": 23,
+    "cache_hits": 0
+  },
+  "total_cases": 42,
+  "improvement": {
+    "success_gained": 22,
+    "accuracy_gained": 0.0,
+    "speedup": 2.316673403312379,
+    "timeouts_eliminated": 22
+  }
+}

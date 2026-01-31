@@ -1,0 +1,66 @@
+version: '3.8'
+
+services:
+  # API Server - main service for production
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: api
+    image: verify-cbl-api:latest
+    ports:
+      - "8000:8000"
+    environment:
+      - PYTHONUNBUFFERED=1
+      # For Ollama integration (if running locally)
+      # - OLLAMA_HOST=http://host.docker.internal:11434
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+
+  # CLI tool for batch processing
+  verify-cbl:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: verify-cbl:latest
+    volumes:
+      # Mount input/output directories
+      - ./input:/app/input:ro
+      - ./output:/app/output
+    environment:
+      - PYTHONUNBUFFERED=1
+    profiles:
+      - batch
+    # Override command for batch processing
+    command: ["batch", "/app/input/statements.cbl", "-o", "/app/output/report.json"]
+
+  # One-off CLI commands
+  verify-cbl-check:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: verify-cbl:latest
+    profiles:
+      - tools
+    command: ["check", "--help"]
+
+  # With Ollama for local LLM translation
+  api-with-ollama:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: api
+    image: verify-cbl-api:latest
+    ports:
+      - "8000:8000"
+    environment:
+      - PYTHONUNBUFFERED=1
+    profiles:
+      - ollama
+    # Use host network to access Ollama on localhost
+    network_mode: host
