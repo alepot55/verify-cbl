@@ -65,3 +65,6 @@ Thumbs.db
 *.java
 !tests/**/*.java
 output/
+
+# Claude Code
+.claude/
