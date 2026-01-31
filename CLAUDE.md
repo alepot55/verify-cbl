@@ -37,7 +37,7 @@ Usa queste skill quando lavori su questo progetto (invocale con `/skill-name`):
 - **Monte Carlo Fuzzing** as fallback when Z3 times out
 - **LLM-powered translation** with self-correcting verification feedback
 
-**Key Achievement:** 100% accuracy on 42 benchmark cases with hybrid verification approach. Comprehensive test suite with 203 tests covering all core modules.
+**Key Achievement:** 100% accuracy on 42 benchmark cases with hybrid verification approach. Comprehensive test suite with 376+ tests covering all core modules.
 
 ## Quick Commands
 
@@ -74,11 +74,20 @@ verify-cbl/
 │   ├── api.py                   # FastAPI REST server
 │   ├── translator.py            # Full-file translation
 │   ├── mcp.py                   # Model Context Protocol server
+│   ├── config.py                # Configuration & DI (NEW)
 │   ├── agent/                   # Neuro-symbolic migration agent
 │   │   ├── __init__.py          # Package exports
 │   │   ├── migration.py         # MigrationAgent
+│   │   ├── errors.py            # ErrorCategory enum (NEW)
 │   │   ├── results.py           # TranslationResult, TranslationAttempt
 │   │   ├── state.py             # AgentState enum
+│   │   ├── diagnostics/         # Error diagnosis (NEW - Strategy pattern)
+│   │   │   ├── base.py          # DiagnosticContext, DiagnosticStrategy
+│   │   │   ├── strategies.py    # 7 error-specific diagnosers
+│   │   │   └── diagnoser.py     # ErrorDiagnoser orchestrator
+│   │   ├── pipeline/            # Translation pipeline (NEW)
+│   │   │   ├── context.py       # TranslationContext, PhaseResult
+│   │   │   └── phases.py        # 6 pipeline phases
 │   │   └── providers/           # LLM providers
 │   │       ├── base.py          # BaseLLM abstract class
 │   │       ├── mock.py          # MockLLM (testing)
@@ -96,7 +105,14 @@ verify-cbl/
 │   │   └── types.py             # Numeric types & rounding
 │   ├── parsers/                 # Language parsers
 │   │   ├── cobol.py             # COBOL COMPUTE parser
-│   │   └── java.py              # Java expression parser
+│   │   ├── java.py              # Java expression parser
+│   │   └── bigdecimal_simplifier.py  # BigDecimal cleanup (NEW)
+│   ├── prompts/                 # LLM prompt templates (NEW)
+│   │   ├── loader.py            # PromptLoader class
+│   │   └── templates/           # YAML templates
+│   │       ├── system.yaml      # System prompt
+│   │       ├── generation.yaml  # Initial translation prompts
+│   │       └── correction.yaml  # Error correction prompts
 │   ├── scanners/                # Static analysis
 │   │   ├── data_division.py     # Extract COBOL variables
 │   │   └── java_extractor.py    # Extract Java statements
@@ -105,10 +121,15 @@ verify-cbl/
 │   │   └── naming.py            # COBOL→Java name conversion
 │   ├── reporting/               # Output & results
 │   └── compare/                 # COBOL vs Java comparison
-├── tests/                       # Test suite (203 tests)
+├── tests/                       # Test suite (376+ tests)
 │   ├── conftest.py              # Shared fixtures (engines, symbols)
 │   ├── test_parser.py           # COBOL parser tests
 │   ├── test_java_parser.py      # Java parser tests
+│   ├── test_bigdecimal_simplifier.py  # Simplifier tests (NEW, 40 tests)
+│   ├── test_diagnostics.py      # Error diagnosis tests (NEW, 41 tests)
+│   ├── test_pipeline.py         # Pipeline tests (NEW, 28 tests)
+│   ├── test_prompts.py          # Prompt loader tests (NEW, 34 tests)
+│   ├── test_config.py           # Configuration tests (NEW, 30 tests)
 │   ├── test_cobol_samples.py    # Sample file tests
 │   ├── test_scenarios.py        # Engine verification tests
 │   ├── test_e2e_agent.py        # Agent E2E tests
@@ -228,6 +249,122 @@ User Input (COBOL + Java)
 - `extract_scale_from_pic()` - PIC 9(5)V99 → 2 decimals
 - `cobol_to_java_name()` - WS-AMOUNT-DUE → amountDue
 - `parse_cobol_vars_string()` - Parse "VAR:PIC, VAR2:PIC2"
+
+### Error Diagnostics (`verify_cbl.agent.diagnostics`)
+
+Strategy pattern for categorizing translation errors:
+
+```python
+from verify_cbl.agent.diagnostics import ErrorDiagnoser, DiagnosticContext
+
+diagnoser = ErrorDiagnoser()
+result = diagnoser.diagnose(
+    java_code="BigDecimal tax = amount.multiply(rate);",
+    cobol_statement="COMPUTE WS-TAX ROUNDED = WS-AMOUNT * 0.22.",
+    verification_result=verification_result,
+)
+print(result.category)      # ErrorCategory.MISSING_SETSCALE
+print(result.suggestions)   # ["Add .setScale(2, RoundingMode.HALF_UP)"]
+```
+
+Strategies (tried in order):
+1. `ParseErrorDiagnoser` - Syntax/variable errors
+2. `MissingOperandDiagnoser` - Variables in COBOL but not Java
+3. `WrongVariableDiagnoser` - Variables in Java but not COBOL
+4. `LargeDriftDiagnoser` - Large drift (wrong operator)
+5. `ChainedCalculationDiagnoser` - Chained rounding issues
+6. `SmallDriftDiagnoser` - Small drift (rounding issues)
+7. `PennyDriftDiagnoser` - Fallback for any other drift
+
+### Translation Pipeline (`verify_cbl.agent.pipeline`)
+
+Phase-based translation with context:
+
+```python
+from verify_cbl.agent.pipeline import TranslationContext, PreValidationPhase, CobolParsingPhase
+
+ctx = TranslationContext(
+    cobol_statement="COMPUTE WS-TAX ROUNDED = WS-AMOUNT * 0.22.",
+    cobol_vars="WS-TAX:9(5)V99, WS-AMOUNT:9(7)V99",
+)
+
+# Execute phases
+pre_validation = PreValidationPhase()
+result = pre_validation.execute(ctx)
+assert result.success
+assert ctx.has_rounded is True  # Set by phase
+
+cobol_parsing = CobolParsingPhase()
+result = cobol_parsing.execute(ctx)
+assert ctx.cobol_expr is not None  # Parsed expression
+```
+
+### Prompt Templates (`verify_cbl.prompts`)
+
+YAML-based prompt management:
+
+```python
+from verify_cbl.prompts import PromptLoader
+
+loader = PromptLoader()
+
+# Get system prompt
+system_prompt = loader.get_system_prompt()
+
+# Render initial translation prompt
+prompt = loader.render_initial_translation(
+    cobol="COMPUTE WS-TAX ROUNDED = WS-AMOUNT * 0.22.",
+    var_mapping="WS-AMOUNT → amount, WS-TAX → tax",
+    scale=2,
+    has_rounded=True,
+)
+
+# Get error-specific fix instructions
+from verify_cbl.agent.errors import ErrorCategory
+fix = loader.get_fix_instruction(ErrorCategory.WRONG_ROUNDING, scale=2, has_rounded=True)
+```
+
+### Configuration (`verify_cbl.config`)
+
+Centralized configuration with YAML/env support:
+
+```python
+from verify_cbl.config import MigrationConfig, EngineConfig, AgentConfig
+
+# Default configuration
+config = MigrationConfig()
+print(config.engine.z3_timeout_ms)  # 2000
+print(config.agent.max_attempts)     # 5
+
+# Load from YAML
+config = MigrationConfig.from_yaml("config.yaml")
+
+# Load from environment
+config = MigrationConfig.from_env()  # Uses VERIFY_CBL_* prefix
+
+# Custom configuration
+config = MigrationConfig(
+    engine=EngineConfig(z3_timeout_ms=5000, fuzzing_iterations=200_000),
+    agent=AgentConfig(max_attempts=10, chained_drift_tolerance=Decimal("0.03")),
+)
+```
+
+### BigDecimal Simplifier (`verify_cbl.parsers.bigdecimal_simplifier`)
+
+Simplifies Java BigDecimal code for Z3 verification:
+
+```python
+from verify_cbl.parsers import BigDecimalSimplifier
+
+simplifier = BigDecimalSimplifier()
+
+result = simplifier.simplify(
+    "amount.multiply(rate).setScale(2, RoundingMode.HALF_UP)"
+)
+print(result.simplified_code)  # "amount * rate"
+print(result.rounding_mode)    # "HALF_UP"
+print(result.scale)            # 2
+```
 
 ## Code Conventions
 
