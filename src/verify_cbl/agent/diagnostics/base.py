@@ -153,12 +153,30 @@ def extract_cobol_vars_from_expression(cobol_statement: str) -> set[str]:
 
     # Normalize: remove WS- prefix, convert to lowercase, remove hyphens
     normalized = set()
+
+    # COBOL keywords and intrinsic functions to exclude
+    cobol_keywords = {
+        # Statement keywords
+        "rounded", "compute", "to", "from", "by", "giving",
+        # Control flow
+        "if", "then", "else", "endif", "perform", "varying", "until",
+        # Boolean operators
+        "and", "or", "not", "greater", "less", "equal", "than",
+        # FUNCTION keyword and intrinsic function names
+        "function", "numval", "numvalc", "abs", "integer", "annuity",
+        "presentvalue", "length", "mod", "sqrt", "max", "min",
+        "sum", "mean", "median", "variance", "random", "current",
+        "date", "time", "when", "compiled",
+        # Array subscript keywords
+        "all",
+    }
+
     for var in matches:
         norm = var.lower().replace("-", "")
         if norm.startswith("ws"):
             norm = norm[2:]
-        # Exclude common keywords
-        if norm not in {"rounded", "compute", "to", "from", "by", "giving"}:
+        # Exclude COBOL keywords and function names
+        if norm not in cobol_keywords:
             normalized.add(norm)
 
     return normalized

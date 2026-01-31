@@ -112,6 +112,26 @@ class TestExtractCobolVars:
         assert "a" in vars_
         assert "b" in vars_
 
+    def test_excludes_function_keywords(self) -> None:
+        """FUNCTION and intrinsic function names should be excluded."""
+        stmt = "COMPUTE WS-PAYMENT = WS-AMOUNT * FUNCTION ANNUITY((WS-RATE / 12) WS-PERIODS)."
+        vars_ = extract_cobol_vars_from_expression(stmt)
+        # Variables should be included
+        assert "amount" in vars_
+        assert "rate" in vars_
+        assert "periods" in vars_
+        # FUNCTION and function names should be excluded
+        assert "function" not in vars_
+        assert "annuity" not in vars_
+
+    def test_excludes_numval_function(self) -> None:
+        """FUNCTION NUMVAL should not be treated as variable."""
+        stmt = "COMPUTE WS-AMOUNT = FUNCTION NUMVAL(WS-INPUT)."
+        vars_ = extract_cobol_vars_from_expression(stmt)
+        assert "input" in vars_
+        assert "function" not in vars_
+        assert "numval" not in vars_
+
     def test_no_equals_sign(self) -> None:
         stmt = "MOVE WS-A TO WS-B"
         vars_ = extract_cobol_vars_from_expression(stmt)

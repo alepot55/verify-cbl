@@ -25,6 +25,7 @@ from verify_cbl.ir import (
     BinaryOperator,
     Constant,
     Expression,
+    FunctionCall,
     PrecisionConstraint,
     RangeConstraint,
     RoundingMode,
@@ -52,6 +53,9 @@ class TokenType(Enum):
     THEN = auto()
     ELSE = auto()
     END_IF = auto()
+
+    # Keywords - FUNCTION
+    FUNCTION = auto()
 
     # Keywords - Comparison
     GREATER = auto()
@@ -389,6 +393,7 @@ class _Tokenizer:
         "THEN": TokenType.THEN,
         "ELSE": TokenType.ELSE,
         "END-IF": TokenType.END_IF,
+        "FUNCTION": TokenType.FUNCTION,
         "GREATER": TokenType.GREATER,
         "LESS": TokenType.LESS,
         "EQUAL": TokenType.EQUAL,
@@ -726,6 +731,10 @@ class CobolComputeParser:
         target_token = self._expect(TokenType.IDENTIFIER, "Expected target variable")
         target_name = target_token.value
 
+        # Skip array subscript if present: ARRAY(INDEX) or ARRAY (INDEX)
+        if self._check(TokenType.LPAREN):
+            self._skip_subscript()
+
         # Ensure target is defined
         if not self.symbol_table.is_defined(target_name):
             if self.auto_declare:
@@ -867,13 +876,18 @@ class CobolComputeParser:
         return self._parse_primary()
 
     def _parse_primary(self) -> Expression:
-        """Parse: primary ::= '(' expression ')' | NUMBER | IDENTIFIER"""
+        """Parse: primary ::= '(' expression ')' | NUMBER | IDENTIFIER | FUNCTION call"""
         # Parenthesized expression
         if self._check(TokenType.LPAREN):
             self._advance_token()
             expr = self._parse_expression()
             self._expect(TokenType.RPAREN, "Expected ')' after expression")
             return expr
+
+        # FUNCTION call: FUNCTION name(args) or FUNCTION name(arg1 arg2)
+        if self._check(TokenType.FUNCTION):
+            self._advance_token()
+            return self._parse_function_call()
 
         # Number literal
         if self._check(TokenType.NUMBER):
@@ -893,6 +907,10 @@ class CobolComputeParser:
         if self._check(TokenType.IDENTIFIER):
             token = self._advance_token()
             var_name = token.value
+
+            # Skip array subscript if present: ARRAY(INDEX) or ARRAY (INDEX)
+            if self._check(TokenType.LPAREN):
+                self._skip_subscript()
 
             if not self.symbol_table.is_defined(var_name):
                 if self.auto_declare:
@@ -915,6 +933,137 @@ class CobolComputeParser:
             line=token.line,
             column=token.column,
         )
+
+    def _parse_function_call(self) -> FunctionCall:
+        """Parse: function_call ::= IDENTIFIER '(' args ')'
+
+        COBOL function arguments are separated by spaces or can be parenthesized.
+        Examples:
+            FUNCTION NUMVAL(WS-INPUT)
+            FUNCTION ANNUITY((RATE / 12) PERIODS)
+            FUNCTION ABS(AMOUNT)
+        """
+        # Function name (must be identifier)
+        func_token = self._expect(TokenType.IDENTIFIER, "Expected function name after FUNCTION")
+        func_name = func_token.value
+
+        # Opening parenthesis
+        self._expect(TokenType.LPAREN, f"Expected '(' after function name {func_name}")
+
+        # Parse arguments (space-separated in COBOL)
+        arguments: list[Expression] = []
+
+        while not self._check(TokenType.RPAREN) and not self._check(TokenType.EOF):
+            # Each argument can be an expression (possibly parenthesized)
+            arg = self._parse_function_argument()
+            arguments.append(arg)
+
+        # Closing parenthesis
+        self._expect(TokenType.RPAREN, f"Expected ')' after function {func_name} arguments")
+
+        return FunctionCall(function_name=func_name, arguments=tuple(arguments))
+
+    def _parse_function_argument(self) -> Expression:
+        """Parse a single function argument.
+
+        Arguments can be:
+        - Simple identifiers: VAR-NAME
+        - Numbers: 12, 0.05
+        - Parenthesized expressions: (RATE / 12)
+        - Simple expressions: A + B (until space or closing paren)
+        """
+        # If it starts with '(', parse parenthesized expression
+        if self._check(TokenType.LPAREN):
+            self._advance_token()
+            expr = self._parse_expression()
+            self._expect(TokenType.RPAREN, "Expected ')' in function argument")
+            return expr
+
+        # Otherwise, parse a single term (identifier, number, or unary)
+        # Don't parse full expressions to avoid consuming the next argument
+        return self._parse_single_argument()
+
+    def _parse_single_argument(self) -> Expression:
+        """Parse a single non-compound argument: identifier, number, or unary."""
+        # Handle unary minus
+        if self._check(TokenType.MINUS):
+            self._advance_token()
+            operand = self._parse_single_argument()
+            return UnaryOp(operand=operand, operator=UnaryOperator.NEG)
+
+        # Number literal
+        if self._check(TokenType.NUMBER):
+            token = self._advance_token()
+            try:
+                value = Decimal(token.value)
+            except InvalidOperation as exc:
+                raise CobolParseError(
+                    f"Invalid number: '{token.value}'",
+                    position=token.position,
+                    line=token.line,
+                    column=token.column,
+                ) from exc
+            return Constant(value=value, type_=NumericType.DECIMAL)
+
+        # Identifier (variable reference)
+        if self._check(TokenType.IDENTIFIER):
+            token = self._advance_token()
+            var_name = token.value
+
+            # Skip array subscript if present: ARRAY(INDEX) or ARRAY(ALL)
+            if self._check(TokenType.LPAREN):
+                self._skip_subscript()
+
+            if not self.symbol_table.is_defined(var_name):
+                if self.auto_declare:
+                    self.symbol_table.define(var_name, "9(9)V99")
+                else:
+                    raise CobolParseError(
+                        f"Undefined variable: '{var_name}'",
+                        position=token.position,
+                        line=token.line,
+                        column=token.column,
+                    )
+
+            return self.symbol_table.lookup(var_name)
+
+        # Nested FUNCTION call
+        if self._check(TokenType.FUNCTION):
+            self._advance_token()
+            return self._parse_function_call()
+
+        token = self._peek()
+        raise CobolParseError(
+            f"Expected function argument, got '{token.value}' ({token.type.name})",
+            position=token.position,
+            line=token.line,
+            column=token.column,
+        )
+
+    def _skip_subscript(self) -> None:
+        """Skip an array subscript like (INDEX) or (ALL).
+
+        COBOL arrays use parentheses for subscripts:
+        - ARRAY(1)
+        - ARRAY(INDEX)
+        - ARRAY(ALL)
+
+        For verification purposes, we ignore subscripts since the
+        mathematical formula is the same regardless of which element.
+        """
+        if not self._check(TokenType.LPAREN):
+            return
+
+        self._advance_token()  # consume '('
+
+        # Skip everything until matching ')'
+        depth = 1
+        while depth > 0 and not self._check(TokenType.EOF):
+            if self._check(TokenType.LPAREN):
+                depth += 1
+            elif self._check(TokenType.RPAREN):
+                depth -= 1
+            self._advance_token()
 
     def _peek(self) -> Token:
         """Return the current token without advancing."""
@@ -982,6 +1131,10 @@ class CobolComputeParser:
 
         target_token = self._expect(TokenType.IDENTIFIER, "Expected target variable")
         target_name = target_token.value
+
+        # Skip array subscript if present: ARRAY(INDEX) or ARRAY (INDEX)
+        if self._check(TokenType.LPAREN):
+            self._skip_subscript()
 
         if not self.symbol_table.is_defined(target_name):
             if self.auto_declare:

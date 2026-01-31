@@ -209,3 +209,39 @@ class RoundingOp(Expression):
 
     def __repr__(self) -> str:
         return f"round({self.operand!r}, {self.scale}, {self.mode.value})"
+
+
+class FunctionCall(Expression):
+    """
+    A COBOL intrinsic function call.
+
+    Represents COBOL functions like NUMVAL, ANNUITY, ABS, INTEGER, etc.
+
+    Examples:
+        FUNCTION NUMVAL(WS-INPUT)
+        FUNCTION ANNUITY(RATE / 12, PERIODS)
+        FUNCTION ABS(WS-DELTA)
+    """
+
+    function_name: str
+    arguments: tuple[Expression, ...]
+
+    @field_validator("arguments", mode="before")
+    @classmethod
+    def coerce_arguments(cls, v: list[Expression] | tuple[Expression, ...]) -> tuple[Expression, ...]:
+        if isinstance(v, list):
+            return tuple(v)
+        return v
+
+    @property
+    def numeric_type(self) -> NumericType:
+        # Most COBOL functions return DECIMAL
+        return NumericType.DECIMAL
+
+    def with_type(self, new_type: NumericType) -> Self:
+        # Functions keep their own type semantics
+        return self
+
+    def __repr__(self) -> str:
+        args_str = ", ".join(repr(arg) for arg in self.arguments)
+        return f"FUNCTION {self.function_name}({args_str})"

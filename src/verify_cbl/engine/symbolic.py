@@ -17,6 +17,7 @@ from verify_cbl.ir import (
     BinaryOp,
     Constant,
     Expression,
+    FunctionCall,
     IntegralConstraint,
     NonNegativeConstraint,
     PositiveConstraint,
@@ -412,8 +413,114 @@ class SymbolicEngine:
                 )
                 return strategy.apply_rounding(z3_operand, scale, mode)
 
+            case FunctionCall(function_name=func_name, arguments=args):
+                return self._transpile_function(func_name, args, z3_vars, strategy)
+
             case _:
                 raise ValueError(f"Unsupported expression type: {type(expr)}")
+
+    def _transpile_function(
+        self,
+        func_name: str,
+        args: tuple,
+        z3_vars: dict[str, tuple[z3.ExprRef, TypeStrategy]],
+        strategy: TypeStrategy,
+    ) -> z3.ExprRef:
+        """Transpile a COBOL intrinsic function call to Z3.
+
+        Supported functions:
+        - NUMVAL: Convert alphanumeric to numeric (pass-through for verification)
+        - NUMVAL-C: Convert currency string to numeric (pass-through)
+        - ABS: Absolute value
+        - INTEGER: Truncate to integer (floor)
+        - ANNUITY: Annuity factor = rate / (1 - (1 + rate)^(-periods))
+        """
+        func_upper = func_name.upper()
+
+        if func_upper in ("NUMVAL", "NUMVAL-C"):
+            # For verification purposes, NUMVAL just returns the numeric value
+            # of the first argument (assumes input is valid numeric string)
+            if len(args) < 1:
+                raise ValueError(f"FUNCTION {func_upper} requires at least 1 argument")
+            return self._transpile(args[0], z3_vars)
+
+        elif func_upper == "ABS":
+            if len(args) != 1:
+                raise ValueError(f"FUNCTION ABS requires exactly 1 argument")
+            z3_arg = self._transpile(args[0], z3_vars)
+            real_arg = self._to_real(z3_arg, args[0].numeric_type)
+            return z3.If(real_arg >= 0, real_arg, -real_arg)
+
+        elif func_upper == "INTEGER":
+            # INTEGER truncates towards zero (like TRUNC in other languages)
+            if len(args) != 1:
+                raise ValueError(f"FUNCTION INTEGER requires exactly 1 argument")
+            z3_arg = self._transpile(args[0], z3_vars)
+            real_arg = self._to_real(z3_arg, args[0].numeric_type)
+            # COBOL INTEGER truncates towards negative infinity (floor)
+            return z3.ToReal(z3.ToInt(real_arg))
+
+        elif func_upper == "ANNUITY":
+            # ANNUITY(rate, periods) = rate / (1 - (1 + rate)^(-periods))
+            # This is the periodic payment factor for loans
+            if len(args) != 2:
+                raise ValueError(f"FUNCTION ANNUITY requires exactly 2 arguments")
+
+            z3_rate = self._transpile(args[0], z3_vars)
+            z3_periods = self._transpile(args[1], z3_vars)
+
+            real_rate = self._to_real(z3_rate, args[0].numeric_type)
+            real_periods = self._to_real(z3_periods, args[1].numeric_type)
+
+            # Create an uninterpreted function for ANNUITY
+            # Z3 can't easily handle arbitrary real powers, so we treat this symbolically
+            # and rely on fuzzing for actual verification
+            annuity_func = z3.Function('ANNUITY', z3.RealSort(), z3.RealSort(), z3.RealSort())
+            return annuity_func(real_rate, real_periods)
+
+        elif func_upper == "PRESENT-VALUE":
+            # PRESENT-VALUE(rate, values...) calculates present value of future cash flows
+            # PV = sum(values[i] / (1 + rate)^i) for i = 1 to n
+            if len(args) < 2:
+                raise ValueError(f"FUNCTION PRESENT-VALUE requires at least 2 arguments (rate and values)")
+
+            z3_rate = self._transpile(args[0], z3_vars)
+            real_rate = self._to_real(z3_rate, args[0].numeric_type)
+
+            # For arrays/multiple values, create uninterpreted function
+            # since Z3 can't handle dynamic sums with powers
+            if len(args) == 2:
+                # Simple case: single value
+                z3_value = self._transpile(args[1], z3_vars)
+                real_value = self._to_real(z3_value, args[1].numeric_type)
+                pv_func = z3.Function('PRESENT_VALUE', z3.RealSort(), z3.RealSort(), z3.RealSort())
+                return pv_func(real_rate, real_value)
+            else:
+                # Multiple values - use variadic uninterpreted function
+                arg_types = [z3.RealSort()] * len(args)
+                pv_func = z3.Function('PRESENT_VALUE', *arg_types, z3.RealSort())
+                z3_args = [self._transpile(arg, z3_vars) for arg in args]
+                real_args = [self._to_real(z3_args[i], args[i].numeric_type) for i in range(len(args))]
+                return pv_func(*real_args)
+
+        elif func_upper == "LENGTH":
+            # LENGTH returns the length of a string - for numeric contexts, use 1 arg
+            if len(args) != 1:
+                raise ValueError(f"FUNCTION LENGTH requires exactly 1 argument")
+            # For verification, we can't know string length at verification time
+            # Return a symbolic value
+            z3_arg = self._transpile(args[0], z3_vars)
+            # Just return the argument's byte length representation (1 for each digit)
+            return z3_arg  # Simplified - actual length would need string tracking
+
+        else:
+            # Unknown function - create an uninterpreted function
+            # This allows Z3 to reason about it symbolically
+            arg_types = [z3.RealSort()] * len(args)
+            func = z3.Function(func_upper, *arg_types, z3.RealSort())
+            z3_args = [self._transpile(arg, z3_vars) for arg in args]
+            real_args = [self._to_real(z3_args[i], args[i].numeric_type) for i in range(len(args))]
+            return func(*real_args)
 
     def _convert_to_type(
         self,

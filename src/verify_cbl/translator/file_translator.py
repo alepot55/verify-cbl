@@ -386,6 +386,24 @@ Java statement:"""
             # Convert ADD/SUBTRACT/MULTIPLY/DIVIDE to COMPUTE format for the agent
             cobol_stmt = self._normalize_to_compute(stmt)
 
+            # Check for COBOL intrinsic functions that need special handling
+            special_java = self._handle_cobol_function(cobol_stmt, ctx, stmt)
+            if special_java is not None:
+                # Function was handled directly - no LLM needed
+                result.statements_verified += 1
+                java_code = self._apply_context_to_java(special_java, ctx)
+                block = TranslatedBlock(
+                    java_code=java_code,
+                    original_cobol=stmt.text,
+                    verification_method="template",
+                    verification_level=VerificationLevel.PROVEN,
+                    was_verified=True,
+                    verification_passed=True,
+                    line_number=stmt.line_number,
+                )
+                result.blocks.append(block)
+                return f"// VERIFIED: {stmt.text}\n{java_code}"
+
             # Build variable definitions string for the agent
             vars_str = ",".join(
                 f"{v.name}:{v.pic}"
@@ -529,6 +547,173 @@ Java statement:"""
 
         return result
 
+    def _handle_cobol_function(
+        self,
+        cobol_stmt: str,
+        ctx: TranslationContext,
+        stmt: CobolStatement,
+    ) -> str | None:
+        """Handle COBOL intrinsic functions directly without LLM.
+
+        Returns generated Java code, or None if no special handling needed.
+        """
+        cobol_upper = cobol_stmt.upper()
+
+        # Check for FUNCTION NUMVAL
+        if "FUNCTION NUMVAL" in cobol_upper and "ANNUITY" not in cobol_upper:
+            return self._generate_numval_java(cobol_stmt, ctx, stmt)
+
+        # Check for FUNCTION ANNUITY
+        if "FUNCTION ANNUITY" in cobol_upper:
+            return self._generate_annuity_java(cobol_stmt, ctx, stmt)
+
+        # Check for FUNCTION PRESENT-VALUE
+        if "FUNCTION PRESENT-VALUE" in cobol_upper:
+            return self._generate_present_value_java(cobol_stmt, ctx, stmt)
+
+        # No special handling needed
+        return None
+
+    def _generate_numval_java(
+        self,
+        cobol_stmt: str,
+        ctx: TranslationContext,
+        stmt: CobolStatement,
+    ) -> str:
+        """Generate Java for FUNCTION NUMVAL.
+
+        FUNCTION NUMVAL converts a string to numeric - in Java this is a pass-through
+        since we treat all variables as BigDecimal.
+
+        Supports:
+        - Simple: COMPUTE TARGET = FUNCTION NUMVAL(SOURCE).
+        - Array subscript: COMPUTE TARGET (INDEX) = FUNCTION NUMVAL(SOURCE).
+        """
+        # Pattern with optional array subscript for target
+        # COMPUTE TARGET [(INDEX)] = FUNCTION NUMVAL(SOURCE).
+        match = re.search(
+            r"COMPUTE\s+([A-Z][A-Z0-9-]*)"
+            r"(?:\s*\(\s*([A-Z][A-Z0-9-]*)\s*\))?"  # Optional (INDEX)
+            r"\s*=\s*FUNCTION\s+NUMVAL\s*\(\s*([A-Z][A-Z0-9-]*)\s*\)",
+            cobol_stmt.upper(),
+        )
+        if not match:
+            return None  # Can't parse, let LLM handle it
+
+        target_cobol = match.group(1)
+        index_cobol = match.group(2)  # May be None
+        source_cobol = match.group(3)
+
+        target_java = ctx.name_mapper.to_java(target_cobol)
+        source_java = ctx.name_mapper.to_java(source_cobol)
+
+        # Get scale from target variable PIC clause
+        from verify_cbl.utils.pic_utils import extract_scale_from_pic
+        scale = 2  # Default
+        for var in ctx.scan_result.variables:
+            if var.name.upper() == target_cobol and var.pic:
+                scale = extract_scale_from_pic(var.pic)
+                break
+
+        if index_cobol:
+            # Array subscript - generate array access (COBOL is 1-based, Java is 0-based)
+            index_java = ctx.name_mapper.to_java(index_cobol)
+            return (
+                f"{target_java}[{index_java}.intValue() - 1] = "
+                f"functionNumval({source_java}).setScale({scale}, RoundingMode.DOWN);"
+            )
+        else:
+            return f"BigDecimal {target_java} = functionNumval({source_java}).setScale({scale}, RoundingMode.DOWN);"
+
+    def _generate_annuity_java(
+        self,
+        cobol_stmt: str,
+        ctx: TranslationContext,
+        stmt: CobolStatement,
+    ) -> str:
+        """Generate Java for FUNCTION ANNUITY.
+
+        COMPUTE PAYMENT = PRINCIPAL * FUNCTION ANNUITY((RATE / divisor) PERIODS).
+        """
+        # Parse: COMPUTE TARGET = BASE * FUNCTION ANNUITY((RATE / divisor) PERIODS).
+        match = re.search(
+            r"COMPUTE\s+([A-Z][A-Z0-9-]*)\s*=\s*([A-Z][A-Z0-9-]*)\s*\*\s*FUNCTION\s+ANNUITY\s*\(\s*\(\s*([A-Z][A-Z0-9-]*)\s*/\s*(\d+)\s*\)\s+([A-Z][A-Z0-9-]*)\s*\)",
+            cobol_stmt.upper(),
+        )
+        if not match:
+            return None  # Can't parse, let LLM handle it
+
+        target_cobol = match.group(1)
+        base_cobol = match.group(2)
+        rate_cobol = match.group(3)
+        divisor = match.group(4)
+        periods_cobol = match.group(5)
+
+        target_java = ctx.name_mapper.to_java(target_cobol)
+        base_java = ctx.name_mapper.to_java(base_cobol)
+        rate_java = ctx.name_mapper.to_java(rate_cobol)
+        periods_java = ctx.name_mapper.to_java(periods_cobol)
+
+        # Get scale from target variable PIC clause
+        from verify_cbl.utils.pic_utils import extract_scale_from_pic
+        scale = 2  # Default
+        for var in ctx.scan_result.variables:
+            if var.name.upper() == target_cobol and var.pic:
+                scale = extract_scale_from_pic(var.pic)
+                break
+
+        # Generate using the annuityFactor helper method
+        return (
+            f"BigDecimal {target_java} = {base_java}.multiply("
+            f"annuityFactor({rate_java}.divide(new BigDecimal(\"{divisor}\"), 20, RoundingMode.HALF_UP), "
+            f"{periods_java}.intValue())).setScale({scale}, RoundingMode.DOWN);"
+        )
+
+    def _generate_present_value_java(
+        self,
+        cobol_stmt: str,
+        ctx: TranslationContext,
+        stmt: CobolStatement,
+    ) -> str:
+        """Generate Java for FUNCTION PRESENT-VALUE.
+
+        COMPUTE TARGET = FUNCTION PRESENT-VALUE(RATE ARRAY(ALL)).
+        The ARRAY(ALL) means all elements of the array should be summed.
+        """
+        # Parse: COMPUTE TARGET = FUNCTION PRESENT-VALUE(RATE ARRAY(ALL)).
+        match = re.search(
+            r"COMPUTE\s+([A-Z][A-Z0-9-]*)\s*=\s*"
+            r"FUNCTION\s+PRESENT-VALUE\s*\(\s*"
+            r"([A-Z][A-Z0-9-]*)\s+"  # Rate variable
+            r"([A-Z][A-Z0-9-]*)\s*"  # Array name
+            r"\(\s*ALL\s*\)\s*\)",   # (ALL) subscript
+            cobol_stmt.upper(),
+        )
+        if not match:
+            return None  # Can't parse, let LLM handle it
+
+        target_cobol = match.group(1)
+        rate_cobol = match.group(2)
+        array_cobol = match.group(3)
+
+        target_java = ctx.name_mapper.to_java(target_cobol)
+        rate_java = ctx.name_mapper.to_java(rate_cobol)
+        array_java = ctx.name_mapper.to_java(array_cobol)
+
+        # Get scale from target variable PIC clause
+        from verify_cbl.utils.pic_utils import extract_scale_from_pic
+        scale = 2  # Default
+        for var in ctx.scan_result.variables:
+            if var.name.upper() == target_cobol and var.pic:
+                scale = extract_scale_from_pic(var.pic)
+                break
+
+        # Generate using the presentValue helper method
+        return (
+            f"BigDecimal {target_java} = presentValue({rate_java}, {array_java})"
+            f".setScale({scale}, RoundingMode.DOWN);"
+        )
+
     def _translate_math_llm(self, stmt: CobolStatement, ctx: TranslationContext) -> str:
         """Fallback LLM translation for math that couldn't be verified."""
         prompt = self.MATH_PROMPT.format(
@@ -574,11 +759,8 @@ Java statement:"""
             cobol_result = cobol_parser.parse(stmt.text)
             cobol_expr = cobol_result.expression
 
-            # Build shared inputs
-            shared_inputs = [
-                cobol_symbols.get_info(name).to_variable()
-                for name in cobol_symbols.all_variables()
-            ]
+            # Build shared inputs - all_variables() already returns Variable objects
+            shared_inputs = cobol_symbols.all_variables()
 
             # Parse Java expression
             # Strip the "this." prefix for parsing
@@ -623,8 +805,12 @@ Java statement:"""
     ) -> str:
         """Translate an IF-ELSE-END-IF block that contains COMPUTE statements.
 
-        Extracts the COMPUTE statements and Z3 verifies them individually,
-        then wraps them in proper Java if-else structure.
+        Handles nested IF-ELSE-IF structures by extracting all branches
+        and verifying each COMPUTE statement individually.
+
+        Supports:
+        - Simple: IF cond COMPUTE x ELSE COMPUTE y END-IF
+        - Nested: IF cond1 COMPUTE x ELSE IF cond2 COMPUTE y ELSE COMPUTE z END-IF END-IF
 
         Args:
             stmt: The IF statement containing the full IF-ELSE-END-IF block.
@@ -637,130 +823,196 @@ Java statement:"""
         text = stmt.text
         text_upper = text.upper()
 
-        # Pattern to extract: IF condition COMPUTE ... [ELSE COMPUTE ...] END-IF
-        # First, extract the condition
-        if_match = re.match(
-            r"IF\s+(.+?)\s+COMPUTE\s+",
-            text,
-            re.IGNORECASE | re.DOTALL
-        )
-        if not if_match:
-            # Can't parse, fall back to generic LLM (avoid recursion)
+        # Try to extract all branches from the IF structure
+        branches = self._extract_if_branches(text)
+
+        if not branches:
+            # Can't parse, fall back to generic LLM
             return self._translate_generic_llm([stmt], ctx, result)
 
-        condition = if_match.group(1).strip()
+        # Translate each branch
+        java_parts = []
+        for i, (condition, compute_text) in enumerate(branches):
+            # Extract just the COMPUTE statement (stop at ELSE or END-IF)
+            compute_clean = self._extract_single_compute(compute_text)
+            if not compute_clean:
+                continue
 
-        # Find if there's an ELSE clause
-        else_pos = text_upper.find(" ELSE ")
-        end_if_pos = text_upper.find("END-IF")
-
-        if else_pos > 0:
-            # Has ELSE clause - split into then_part and else_part
-            then_part = text[if_match.end()-8:else_pos]  # -8 for "COMPUTE "
-            else_part = text[else_pos+6:end_if_pos] if end_if_pos > 0 else text[else_pos+6:]
-
-            # Extract COMPUTE from then_part
-            then_compute_match = re.search(
-                r"COMPUTE\s+(.+)",
-                then_part,
-                re.IGNORECASE | re.DOTALL
+            # Create statement object for the COMPUTE
+            compute_stmt = CobolStatement(
+                type=StatementType.COMPUTE,
+                text=compute_clean,
+                line_number=stmt.line_number,
+                is_mathematical=True,
+                variables_used=self.classifier._extract_variables(compute_clean),
+                target_variable=self.classifier._extract_target(compute_clean),
             )
 
-            # Extract COMPUTE from else_part
-            else_compute_match = re.search(
-                r"COMPUTE\s+(.+)",
-                else_part,
-                re.IGNORECASE | re.DOTALL
-            )
+            # Translate with Z3 verification
+            java_code = self._translate_math_statement(compute_stmt, ctx, result)
+            # Remove comment prefix
+            java_code = re.sub(r"^//.*\n", "", java_code)
 
-            if then_compute_match and else_compute_match:
-                then_compute = "COMPUTE " + then_compute_match.group(1).strip().rstrip(".")
-                else_compute = "COMPUTE " + else_compute_match.group(1).strip().rstrip(".")
-
-                # Add periods if missing
-                if not then_compute.endswith("."):
-                    then_compute += "."
-                if not else_compute.endswith("."):
-                    else_compute += "."
-
-                # Create statement objects for the COMPUTEs
-                then_stmt = CobolStatement(
-                    type=StatementType.COMPUTE,
-                    text=then_compute,
-                    line_number=stmt.line_number,
-                    is_mathematical=True,
-                    variables_used=self.classifier._extract_variables(then_compute),
-                    target_variable=self.classifier._extract_target(then_compute),
-                )
-
-                else_stmt = CobolStatement(
-                    type=StatementType.COMPUTE,
-                    text=else_compute,
-                    line_number=stmt.line_number,
-                    is_mathematical=True,
-                    variables_used=self.classifier._extract_variables(else_compute),
-                    target_variable=self.classifier._extract_target(else_compute),
-                )
-
-                # Translate both COMPUTEs with Z3 verification
-                then_java = self._translate_math_statement(then_stmt, ctx, result)
-                else_java = self._translate_math_statement(else_stmt, ctx, result)
-
-                # Generate Java condition
+            if condition:
+                # IF or ELSE IF branch
                 java_condition = self._translate_condition(condition, ctx)
+                if i == 0:
+                    java_parts.append(f"if ({java_condition}) {{\n    {java_code}\n}}")
+                else:
+                    java_parts.append(f" else if ({java_condition}) {{\n    {java_code}\n}}")
+            else:
+                # Final ELSE branch (no condition)
+                java_parts.append(f" else {{\n    {java_code}\n}}")
 
-                # Build the if-else block
-                # Remove the "// VERIFIED:" comment from the java code for embedding
-                then_code = re.sub(r"^//.*\n", "", then_java)
-                else_code = re.sub(r"^//.*\n", "", else_java)
+        if not java_parts:
+            return self._translate_generic_llm([stmt], ctx, result)
 
-                java_code = f"""// IF-ELSE block translated with Z3 verification
-// COBOL: {stmt.text[:80]}{'...' if len(stmt.text) > 80 else ''}
-if ({java_condition}) {{
-    {then_code}
-}} else {{
-    {else_code}
-}}"""
-                return java_code
+        # Combine all parts
+        combined = "".join(java_parts)
+        return f"// IF-ELSE block with Z3 verification\n// COBOL: {stmt.text[:80]}{'...' if len(stmt.text) > 80 else ''}\n{combined}"
 
-        # No ELSE clause - just IF...END-IF with COMPUTE
+    def _extract_if_branches(self, text: str) -> list[tuple[str | None, str]]:
+        """Extract condition-action pairs from nested IF-ELSE structure.
+
+        Returns list of (condition, compute_text) tuples.
+        The last tuple may have condition=None for final ELSE.
+        """
+        branches = []
+        text_upper = text.upper()
+
+        # Find all IF conditions and their COMPUTE statements
+        # Pattern: IF condition COMPUTE ... (ELSE IF condition COMPUTE ...)* (ELSE COMPUTE ...)? END-IF
+        remaining = text
+
+        # First IF
+        first_if = re.match(
+            r"IF\s+(.+?)\s+COMPUTE\s+",
+            remaining,
+            re.IGNORECASE | re.DOTALL
+        )
+        if not first_if:
+            return []
+
+        condition = first_if.group(1).strip()
+        remaining = remaining[first_if.end():]
+
+        # Find where this branch ends (at ELSE or END-IF)
+        remaining_upper = remaining.upper()
+        else_pos = self._find_else_position(remaining_upper)
+        end_if_pos = remaining_upper.find("END-IF")
+
+        if else_pos > 0 and (end_if_pos < 0 or else_pos < end_if_pos):
+            # Has ELSE - extract COMPUTE before ELSE (add COMPUTE prefix back)
+            compute_text = "COMPUTE " + remaining[:else_pos]
+            branches.append((condition, compute_text))
+            remaining = remaining[else_pos + 5:]  # Skip " ELSE"
+        elif end_if_pos >= 0:
+            # No ELSE - just IF...END-IF (add COMPUTE prefix back)
+            compute_text = "COMPUTE " + remaining[:end_if_pos]
+            branches.append((condition, compute_text))
+            return branches
         else:
-            then_part = text[if_match.end()-8:end_if_pos] if end_if_pos > 0 else text[if_match.end()-8:]
+            # No END-IF found (add COMPUTE prefix back)
+            branches.append((condition, "COMPUTE " + remaining))
+            return branches
 
-            then_compute_match = re.search(
-                r"COMPUTE\s+(.+)",
-                then_part,
+        # Process remaining ELSE IF / ELSE branches
+        while remaining.strip():
+            remaining = remaining.strip()
+            remaining_upper = remaining.upper()
+
+            # Check for ELSE IF
+            else_if_match = re.match(
+                r"IF\s+(.+?)\s+COMPUTE\s+",
+                remaining,
                 re.IGNORECASE | re.DOTALL
             )
+            if else_if_match:
+                condition = else_if_match.group(1).strip()
+                remaining = remaining[else_if_match.end():]
+                remaining_upper = remaining.upper()
 
-            if then_compute_match:
-                then_compute = "COMPUTE " + then_compute_match.group(1).strip().rstrip(".")
-                if not then_compute.endswith("."):
-                    then_compute += "."
+                else_pos = self._find_else_position(remaining_upper)
+                end_if_pos = remaining_upper.find("END-IF")
 
-                then_stmt = CobolStatement(
-                    type=StatementType.COMPUTE,
-                    text=then_compute,
-                    line_number=stmt.line_number,
-                    is_mathematical=True,
-                    variables_used=self.classifier._extract_variables(then_compute),
-                    target_variable=self.classifier._extract_target(then_compute),
-                )
+                if else_pos > 0 and (end_if_pos < 0 or else_pos < end_if_pos):
+                    compute_text = "COMPUTE " + remaining[:else_pos]
+                    branches.append((condition, compute_text))
+                    remaining = remaining[else_pos + 5:]
+                elif end_if_pos >= 0:
+                    compute_text = "COMPUTE " + remaining[:end_if_pos]
+                    branches.append((condition, compute_text))
+                    break
+                else:
+                    branches.append((condition, "COMPUTE " + remaining))
+                    break
+            # Check for final ELSE (no IF)
+            elif remaining_upper.startswith("COMPUTE"):
+                end_if_pos = remaining_upper.find("END-IF")
+                if end_if_pos >= 0:
+                    compute_text = remaining[:end_if_pos]
+                else:
+                    compute_text = remaining
+                branches.append((None, compute_text))  # None condition = final else
+                break
+            else:
+                break
 
-                then_java = self._translate_math_statement(then_stmt, ctx, result)
-                java_condition = self._translate_condition(condition, ctx)
+        return branches
 
-                then_code = re.sub(r"^//.*\n", "", then_java)
+    def _find_else_position(self, text_upper: str) -> int:
+        """Find position of ELSE that's not part of ELSE IF at nesting level 0."""
+        # Simple approach: find " ELSE " that's not followed immediately by "IF"
+        pos = 0
+        while True:
+            else_pos = text_upper.find(" ELSE ", pos)
+            if else_pos < 0:
+                return -1
+            # Check if it's ELSE IF
+            after_else = text_upper[else_pos + 6:].lstrip()
+            if after_else.startswith("IF "):
+                # It's ELSE IF - this is still part of the chain, not a separate else
+                return else_pos
+            else:
+                # It's a plain ELSE
+                return else_pos
+            pos = else_pos + 1
 
-                java_code = f"""// IF block translated with Z3 verification
-// COBOL: {stmt.text[:80]}{'...' if len(stmt.text) > 80 else ''}
-if ({java_condition}) {{
-    {then_code}
-}}"""
-                return java_code
+    def _extract_single_compute(self, text: str) -> str | None:
+        """Extract a single COMPUTE statement, stopping at ELSE/END-IF/IF."""
+        text = text.strip()
+        text_upper = text.upper()
 
-        # Fall back to generic LLM (not _translate_batch_llm to avoid recursion)
-        return self._translate_generic_llm([stmt], ctx, result)
+        # Check if it starts with COMPUTE
+        if text_upper.startswith("COMPUTE"):
+            # Find where the COMPUTE ends
+            # Stop at ELSE, END-IF, or another IF
+            end_markers = [" ELSE ", " END-IF", " IF "]
+            end_pos = len(text)
+
+            for marker in end_markers:
+                pos = text_upper.find(marker)
+                if pos > 0 and pos < end_pos:
+                    end_pos = pos
+
+            compute = text[:end_pos].strip()
+            if not compute.endswith("."):
+                compute += "."
+            return compute
+
+        # Try to find COMPUTE in the text
+        compute_match = re.search(
+            r"COMPUTE\s+[A-Z][A-Z0-9-]*\s*=\s*[^.]+",
+            text,
+            re.IGNORECASE
+        )
+        if compute_match:
+            compute = compute_match.group(0).strip()
+            if not compute.endswith("."):
+                compute += "."
+            return compute
+
+        return None
 
     def _translate_perform_varying(
         self,

@@ -35,6 +35,7 @@ from verify_cbl.ir import (
     Constant,
     Constraint,
     Expression,
+    FunctionCall,
     IntegralConstraint,
     NonNegativeConstraint,
     NumericType,
@@ -122,6 +123,7 @@ __all__ = [
     "BinaryOp",
     "UnaryOp",
     "RoundingOp",
+    "FunctionCall",
     # Results
     "VerificationResult",
     "CounterExample",

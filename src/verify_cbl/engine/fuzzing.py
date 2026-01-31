@@ -18,6 +18,7 @@ from verify_cbl.ir import (
     BinaryOperator,
     Constant,
     Expression,
+    FunctionCall,
     RangeConstraint,
     RoundingMode,
     RoundingOp,
@@ -161,6 +162,63 @@ def _compile_expr_decimal(expr: Expression) -> Callable[[dict[str, Decimal]], De
 
         return round_fn
 
+    elif isinstance(expr, FunctionCall):
+        func_name = expr.function_name.upper()
+        arg_fns = [_compile_expr_decimal(arg) for arg in expr.arguments]
+
+        if func_name in ("NUMVAL", "NUMVAL-C"):
+            # NUMVAL returns the first argument as-is (numeric conversion)
+            def numval_fn(inputs: dict[str, Decimal]) -> Decimal:
+                return arg_fns[0](inputs)
+            return numval_fn
+
+        elif func_name == "ABS":
+            def abs_fn(inputs: dict[str, Decimal]) -> Decimal:
+                return abs(arg_fns[0](inputs))
+            return abs_fn
+
+        elif func_name == "INTEGER":
+            def integer_fn(inputs: dict[str, Decimal]) -> Decimal:
+                return Decimal(int(arg_fns[0](inputs)))
+            return integer_fn
+
+        elif func_name == "ANNUITY":
+            # ANNUITY(rate, periods) = rate / (1 - (1 + rate)^(-periods))
+            def annuity_fn(inputs: dict[str, Decimal]) -> Decimal:
+                rate = arg_fns[0](inputs)
+                periods = arg_fns[1](inputs)
+                if rate == 0:
+                    return Decimal("0")
+                one = Decimal("1")
+                one_plus_rate = one + rate
+                # (1 + rate)^periods
+                power = one_plus_rate ** int(periods)
+                if power == one:
+                    return Decimal("0")
+                # rate / (1 - 1/power) = rate * power / (power - 1)
+                return (rate * power) / (power - one)
+            return annuity_fn
+
+        elif func_name == "PRESENT-VALUE":
+            # PV = sum(values[i] / (1 + rate)^i) for i = 1 to n
+            def pv_fn(inputs: dict[str, Decimal]) -> Decimal:
+                rate = arg_fns[0](inputs)
+                one = Decimal("1")
+                one_plus_rate = one + rate
+                total = Decimal("0")
+                for i, arg_fn in enumerate(arg_fns[1:], start=1):
+                    value = arg_fn(inputs)
+                    discount = one_plus_rate ** i
+                    total += value / discount
+                return total
+            return pv_fn
+
+        else:
+            # Unknown function - return first argument as fallback
+            def unknown_fn(inputs: dict[str, Decimal]) -> Decimal:
+                return arg_fns[0](inputs) if arg_fns else Decimal("0")
+            return unknown_fn
+
     else:
         raise ValueError(f"Unknown expression type: {type(expr)}")
 
@@ -279,6 +337,55 @@ def _compile_expr_float(expr: Expression) -> Callable[[dict[str, float]], float]
                 return round(value * multiplier) / multiplier
 
             return round_half_up_fn
+
+    elif isinstance(expr, FunctionCall):
+        func_name = expr.function_name.upper()
+        arg_fns = [_compile_expr_float(arg) for arg in expr.arguments]
+
+        if func_name in ("NUMVAL", "NUMVAL-C"):
+            def numval_fn(inputs: dict[str, float]) -> float:
+                return arg_fns[0](inputs)
+            return numval_fn
+
+        elif func_name == "ABS":
+            def abs_fn(inputs: dict[str, float]) -> float:
+                return abs(arg_fns[0](inputs))
+            return abs_fn
+
+        elif func_name == "INTEGER":
+            def integer_fn(inputs: dict[str, float]) -> float:
+                return float(int(arg_fns[0](inputs)))
+            return integer_fn
+
+        elif func_name == "ANNUITY":
+            def annuity_fn(inputs: dict[str, float]) -> float:
+                rate = arg_fns[0](inputs)
+                periods = arg_fns[1](inputs)
+                if rate == 0:
+                    return 0.0
+                one_plus_rate = 1.0 + rate
+                power = one_plus_rate ** int(periods)
+                if power == 1.0:
+                    return 0.0
+                return (rate * power) / (power - 1.0)
+            return annuity_fn
+
+        elif func_name == "PRESENT-VALUE":
+            def pv_fn(inputs: dict[str, float]) -> float:
+                rate = arg_fns[0](inputs)
+                one_plus_rate = 1.0 + rate
+                total = 0.0
+                for i, arg_fn in enumerate(arg_fns[1:], start=1):
+                    value = arg_fn(inputs)
+                    discount = one_plus_rate ** i
+                    total += value / discount
+                return total
+            return pv_fn
+
+        else:
+            def unknown_fn(inputs: dict[str, float]) -> float:
+                return arg_fns[0](inputs) if arg_fns else 0.0
+            return unknown_fn
 
     else:
         raise ValueError(f"Unknown expression type: {type(expr)}")

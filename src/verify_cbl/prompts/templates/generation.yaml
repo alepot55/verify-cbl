@@ -50,6 +50,25 @@ initial_translation: |
     COMPUTE FACTOR ROUNDED = (1 + RATE) ** YEARS.
     → BigDecimal factor = BigDecimal.ONE.add(rate).pow(years.intValue()).setScale({scale}, {rounding_mode});
 
+  COBOL INTRINSIC FUNCTIONS (use helper methods):
+  • FUNCTION NUMVAL(x) - use variable directly OR functionNumval():
+    COMPUTE AMOUNT = FUNCTION NUMVAL(AMOUNT-IN).
+    → BigDecimal amount = functionNumval(amountIn).setScale({scale}, {rounding_mode});
+    OR simply: BigDecimal amount = amountIn.setScale({scale}, {rounding_mode});
+
+  • FUNCTION ANNUITY(rate, periods) - use annuityFactor() helper:
+    COMPUTE PAYMENT = LOAN-AMOUNT * FUNCTION ANNUITY((INTEREST / 12) NO-OF-PERIODS).
+    → BigDecimal payment = loanAmount.multiply(annuityFactor(interest.divide(new BigDecimal("12"), 20, RoundingMode.HALF_UP), noOfPeriods.intValue())).setScale({scale}, {rounding_mode});
+    ⚠️ annuityFactor(rate, periods) is a helper method - just call it!
+
+  • FUNCTION ABS(x) - absolute value:
+    COMPUTE RESULT = FUNCTION ABS(DELTA).
+    → BigDecimal result = delta.abs().setScale({scale}, {rounding_mode});
+
+  • FUNCTION PRESENT-VALUE(rate, values...) - use presentValue() helper:
+    COMPUTE PV = FUNCTION PRESENT-VALUE(RATE VALUES).
+    → BigDecimal pv = presentValue(rate, value1, value2, ...).setScale({scale}, {rounding_mode});
+
   CRITICAL:
   - FINAL setScale MUST use {rounding_mode}!
   - Use ONLY variables that appear in the COBOL expression above!

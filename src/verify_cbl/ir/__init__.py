@@ -17,6 +17,7 @@ from verify_cbl.ir.expressions import (
     BinaryOp,
     Constant,
     Expression,
+    FunctionCall,
     RoundingOp,
     UnaryOp,
     Variable,
@@ -48,4 +49,5 @@ __all__ = [
     "BinaryOp",
     "UnaryOp",
     "RoundingOp",
+    "FunctionCall",
 ]

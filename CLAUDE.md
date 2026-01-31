@@ -159,7 +159,7 @@ verify-cbl/
 │   ├── test_compare.py          # Compare module tests (matcher, reports)
 │   ├── test_translator.py       # Translator module tests (60 tests)
 │   ├── cobol_samples/           # 10 sample COBOL programs
-│   └── industrial_cases/        # 5 complex real-world cases
+│   └── industrial_cases/        # 8 complex real-world cases
 ├── demo/                        # Streamlit web demo
 └── benchmarks/                  # Performance benchmarks
     ├── cases.py                 # 42 test cases
@@ -201,7 +201,7 @@ User Input (COBOL + Java)
 
 ### IR (Intermediate Representation)
 
-- **Expression nodes:** `Constant`, `Variable`, `BinaryOp`, `UnaryOp`, `RoundingOp`
+- **Expression nodes:** `Constant`, `Variable`, `BinaryOp`, `UnaryOp`, `RoundingOp`, `FunctionCall`
 - **Operators:** ADD, SUB, MUL, DIV, MOD, POWER
 - **Rounding modes:** HALF_UP (COBOL default), DOWN (Java default), FLOOR, CEILING
 
@@ -214,6 +214,80 @@ User Input (COBOL + Java)
 - **ProcedureDivisionParser:** Parses PROCEDURE DIVISION into paragraphs and statements
 - **StatementType:** Enum for all COBOL statement types (COMPUTE, ADD, SUBTRACT, IF, PERFORM, etc.)
 - **CobolStatement/CobolParagraph:** Data classes for parsed COBOL structures
+- **FunctionCall:** IR node for COBOL intrinsic functions
+
+### COBOL Intrinsic Functions
+
+The parser supports COBOL intrinsic functions in COMPUTE statements:
+
+```cobol
+COMPUTE LOAN-AMOUNT = FUNCTION NUMVAL(LOAN-AMOUNT-IN).
+COMPUTE PAYMENT = LOAN-AMOUNT * FUNCTION ANNUITY((INTEREST / 12) NO-OF-PERIODS).
+COMPUTE ABS-VALUE = FUNCTION ABS(WS-DELTA).
+```
+
+**Supported Functions:**
+- `NUMVAL(string)` - Convert alphanumeric to numeric (pass-through for verification)
+- `NUMVAL-C(string)` - Convert currency string to numeric
+- `ABS(value)` - Absolute value
+- `INTEGER(value)` - Truncate to integer (floor)
+- `ANNUITY(rate, periods)` - Annuity factor for loan calculations
+- `PRESENT-VALUE(rate, values...)` - Present value of future cash flows
+
+**Verification:**
+- Simple functions (NUMVAL, ABS, INTEGER) are fully verified with Z3
+- Complex functions (ANNUITY, PRESENT-VALUE) use uninterpreted functions in Z3, with fuzzing fallback
+
+**Usage Example:**
+```python
+from verify_cbl.parsers import CobolComputeParser, SymbolTable
+
+symbols = SymbolTable()
+symbols.define('LOAN-AMOUNT-IN', '9(9)')
+symbols.define('LOAN-AMOUNT', '9(7)V99')
+
+parser = CobolComputeParser(symbols)
+result = parser.parse('COMPUTE LOAN-AMOUNT = FUNCTION NUMVAL(LOAN-AMOUNT-IN).')
+
+# result.expression contains FunctionCall node
+print(result.expression)  # round(FUNCTION NUMVAL(Var(LOAN-AMOUNT-IN)), 2, down)
+```
+
+### COBOL Array Subscripts
+
+The parser handles COBOL array subscripts in COMPUTE statements. Subscripts are skipped during parsing because the mathematical formula is the same regardless of which array element is accessed.
+
+**Supported Syntax:**
+```cobol
+*> Target with subscript (with or without space before parenthesis)
+COMPUTE VALUE-AMOUNT (COUNTER) = INPUT-1 * 2.
+COMPUTE VALUE-AMOUNT(COUNTER) = INPUT-1 * 2.
+
+*> Expression with subscripted variable
+COMPUTE RESULT = BUFFER-ARRAY(INDEX) * 0.10.
+
+*> ALL keyword for array operations
+COMPUTE PAYMENT = FUNCTION PRESENT-VALUE(INTEREST VALUE-AMOUNT(ALL)).
+
+*> Numeric subscripts
+COMPUTE TOTAL = ARR-A(1) + ARR-B(2) + ARR-A(3).
+
+*> Subscript with arithmetic expression
+COMPUTE RESULT = DATA-ARRAY(I + 1) * 2.
+```
+
+**How It Works:**
+- The parser's `_skip_subscript()` method skips content between `(` and `)` after identifiers
+- This is called after parsing the target variable and after each identifier in expressions
+- The base variable name (without subscript) is used for verification
+- Z3/Fuzzer verifies the formula; array indexing is handled at runtime
+
+**Example from IBM COBVALU:**
+```cobol
+*> Original COBOL with subscripts
+COMPUTE VALUE-AMOUNT (COUNTER) = FUNCTION NUMVAL(INPUT-1).
+COMPUTE PAYMENT = FUNCTION PRESENT-VALUE(INTEREST VALUE-AMOUNT(ALL)).
+```
 
 ### Agent Package (`verify_cbl.agent`)
 
@@ -411,6 +485,39 @@ result = translator.translate_file("legacy.cbl", "Modern.java")
 print(f"Math verified: {result.statements_verified}/{result.statements_total}")
 ```
 
+**Template-Based Verification:**
+Deterministically correct Java code for COBOL intrinsic functions (no LLM needed):
+
+```python
+# COBOL intrinsic functions bypass LLM with pre-verified templates:
+# FUNCTION NUMVAL(X) → new BigDecimal(x.trim())
+# FUNCTION ABS(X) → x.abs()
+# FUNCTION INTEGER(X) → x.setScale(0, RoundingMode.DOWN)
+# FUNCTION ANNUITY(R, N) → r.divide(BigDecimal.ONE.subtract(...))
+# FUNCTION PRESENT-VALUE(R, V...) → complex NPV formula
+
+# Template handlers are registered and matched by pattern:
+result.verification_method = 'template'  # No Z3 needed, deterministic
+```
+
+**Nested IF-ELSE-IF Support:**
+The translator handles complex nested conditional structures:
+
+```cobol
+*> Supported: Nested IF-ELSE-IF chains with COMPUTE in each branch
+IF WS-VALUE < WS-MIN-THRESHOLD
+    COMPUTE WS-RESULT = WS-MIN-THRESHOLD
+ELSE
+    IF WS-VALUE > WS-MAX-THRESHOLD
+        COMPUTE WS-RESULT = WS-MAX-THRESHOLD
+    ELSE
+        COMPUTE WS-RESULT = WS-VALUE
+    END-IF
+END-IF.
+```
+
+Each branch's COMPUTE is individually Z3-verified for mathematical correctness.
+
 **NameMapper** - deterministic COBOL→Java name conversion:
 ```python
 from verify_cbl.translator import NameMapper
@@ -548,6 +655,9 @@ uv run python -m benchmarks.profile           # Profile performance
 - `case3_loan_amortization.cbl` - Loan calculations
 - `case4_chained_rounding.cbl` - Multiple rounding operations
 - `case5_forex_settlement.cbl` - Currency exchange with spreads
+- `case6_interest_calculation.cbl` - Daily interest (ACT/365 convention)
+- `case7_tax_withholding.cbl` - Nested IF-ELSE with min/max thresholds
+- `case8_multi_currency.cbl` - FX conversion with bid/ask spread & commission
 
 ## Common Tasks
 

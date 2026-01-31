@@ -658,3 +658,290 @@ class TestEquivalentExpressions:
         )
 
         assert result.is_equivalent, "2 + 3 should equal 5"
+
+
+class TestFunctionParsing:
+    """Tests for COBOL intrinsic function parsing."""
+
+    def test_parse_function_numval(self) -> None:
+        """Parse FUNCTION NUMVAL with single argument."""
+        symbols = SymbolTable()
+        symbols.define("WS-INPUT", "9(9)V99")
+        symbols.define("WS-RESULT", "9(9)V99")
+
+        parser = CobolComputeParser(symbols)
+        result = parser.parse("COMPUTE WS-RESULT = FUNCTION NUMVAL(WS-INPUT).")
+
+        assert result.target == "WS-RESULT"
+        # Expression should contain a FunctionCall
+        from verify_cbl.ir import FunctionCall, RoundingOp
+        assert isinstance(result.expression, RoundingOp)
+        assert isinstance(result.expression.operand, FunctionCall)
+        assert result.expression.operand.function_name == "NUMVAL"
+        assert len(result.expression.operand.arguments) == 1
+
+    def test_parse_function_numval_in_expression(self) -> None:
+        """Parse FUNCTION NUMVAL as part of larger expression."""
+        symbols = SymbolTable()
+        symbols.define("WS-INPUT", "9(9)V99")
+        symbols.define("WS-RESULT", "9(9)V99")
+
+        parser = CobolComputeParser(symbols)
+        result = parser.parse("COMPUTE WS-RESULT = FUNCTION NUMVAL(WS-INPUT) * 0.22.")
+
+        from verify_cbl.ir import FunctionCall, RoundingOp, BinaryOp
+        assert isinstance(result.expression, RoundingOp)
+        assert isinstance(result.expression.operand, BinaryOp)
+        # Left side should be the FUNCTION call
+        assert isinstance(result.expression.operand.left, FunctionCall)
+        assert result.expression.operand.left.function_name == "NUMVAL"
+
+    def test_parse_function_abs(self) -> None:
+        """Parse FUNCTION ABS with single argument."""
+        symbols = SymbolTable()
+        symbols.define("WS-DELTA", "S9(9)V99")
+        symbols.define("WS-RESULT", "9(9)V99")
+
+        parser = CobolComputeParser(symbols)
+        result = parser.parse("COMPUTE WS-RESULT = FUNCTION ABS(WS-DELTA).")
+
+        from verify_cbl.ir import FunctionCall, RoundingOp
+        assert isinstance(result.expression, RoundingOp)
+        assert isinstance(result.expression.operand, FunctionCall)
+        assert result.expression.operand.function_name == "ABS"
+
+    def test_parse_function_annuity(self) -> None:
+        """Parse FUNCTION ANNUITY with two arguments."""
+        symbols = SymbolTable()
+        symbols.define("INTEREST", "9V9(6)")
+        symbols.define("NO-OF-PERIODS", "9(3)")
+        symbols.define("PAYMENT-FACTOR", "9(9)V9(8)")
+
+        parser = CobolComputeParser(symbols)
+        result = parser.parse(
+            "COMPUTE PAYMENT-FACTOR = FUNCTION ANNUITY((INTEREST / 12) NO-OF-PERIODS)."
+        )
+
+        from verify_cbl.ir import FunctionCall, RoundingOp
+        assert isinstance(result.expression, RoundingOp)
+        assert isinstance(result.expression.operand, FunctionCall)
+        assert result.expression.operand.function_name == "ANNUITY"
+        assert len(result.expression.operand.arguments) == 2
+
+    def test_parse_function_integer(self) -> None:
+        """Parse FUNCTION INTEGER with single argument."""
+        symbols = SymbolTable()
+        symbols.define("WS-DECIMAL", "9(9)V99")
+        symbols.define("WS-INT-RESULT", "9(9)")
+
+        parser = CobolComputeParser(symbols)
+        result = parser.parse("COMPUTE WS-INT-RESULT = FUNCTION INTEGER(WS-DECIMAL).")
+
+        from verify_cbl.ir import FunctionCall, RoundingOp
+        assert isinstance(result.expression, RoundingOp)
+        assert isinstance(result.expression.operand, FunctionCall)
+        assert result.expression.operand.function_name == "INTEGER"
+
+    def test_function_numval_verification(self) -> None:
+        """Verify FUNCTION NUMVAL is equivalent to pass-through in Z3."""
+        symbols = SymbolTable()
+        symbols.define("WS-INPUT", "9(5)V99")
+        symbols.define("WS-RESULT", "9(5)V99")
+
+        parser = CobolComputeParser(symbols)
+        cobol_result = parser.parse("COMPUTE WS-RESULT = FUNCTION NUMVAL(WS-INPUT).")
+
+        # For NUMVAL, the result should equal the input (pass-through)
+        input_var = Variable(
+            name="WS-INPUT",
+            type_=NumericType.DECIMAL,
+            constraints=[RangeConstraint(min_value=Decimal("0.01"), max_value=Decimal("1000"))],
+        )
+
+        # Expected: just the input variable with same rounding
+        expected_expr = RoundingOp(operand=input_var, scale=2, mode=RoundingMode.DOWN)
+
+        engine = SymbolicEngine(timeout_ms=2000)
+        result = engine.verify_equivalence(
+            cobol_result.expression, expected_expr, [input_var]
+        )
+
+        assert result.is_equivalent, f"NUMVAL should be pass-through: {result}"
+
+    def test_function_abs_verification(self) -> None:
+        """Verify FUNCTION ABS works correctly with Z3."""
+        symbols = SymbolTable()
+        symbols.define("WS-DELTA", "S9(5)V99")
+        symbols.define("WS-RESULT", "9(5)V99")
+
+        parser = CobolComputeParser(symbols)
+        cobol_result = parser.parse("COMPUTE WS-RESULT = FUNCTION ABS(WS-DELTA).")
+
+        # Create the input variable
+        delta_var = Variable(
+            name="WS-DELTA",
+            type_=NumericType.DECIMAL,
+            constraints=[RangeConstraint(min_value=Decimal("-1000"), max_value=Decimal("1000"))],
+        )
+
+        # Expected: abs(delta) with rounding
+        expected_expr = RoundingOp(operand=delta_var.abs(), scale=2, mode=RoundingMode.DOWN)
+
+        engine = SymbolicEngine(timeout_ms=2000)
+        result = engine.verify_equivalence(
+            cobol_result.expression, expected_expr, [delta_var]
+        )
+
+        assert result.is_equivalent, f"ABS function should match: {result}"
+
+    def test_loan_calculation_with_numval(self) -> None:
+        """Test loan-style calculation similar to COBLOAN example."""
+        symbols = SymbolTable()
+        symbols.define("LOAN-AMOUNT-IN", "9(9)V99")
+        symbols.define("INTEREST-IN", "9V9(6)")
+        symbols.define("LOAN-AMOUNT", "9(9)V99")
+        symbols.define("INTEREST", "9V9(6)")
+
+        parser = CobolComputeParser(symbols)
+
+        # Parse NUMVAL conversion
+        result1 = parser.parse("COMPUTE LOAN-AMOUNT = FUNCTION NUMVAL(LOAN-AMOUNT-IN).")
+        result2 = parser.parse("COMPUTE INTEREST = FUNCTION NUMVAL(INTEREST-IN).")
+
+        from verify_cbl.ir import FunctionCall, RoundingOp
+        assert isinstance(result1.expression.operand, FunctionCall)
+        assert result1.expression.operand.function_name == "NUMVAL"
+        assert isinstance(result2.expression.operand, FunctionCall)
+        assert result2.expression.operand.function_name == "NUMVAL"
+
+
+class TestArraySubscripts:
+    """Tests for COBOL array subscript handling.
+
+    COBOL allows array subscripts like VALUE-AMOUNT(COUNTER) or BUFFER-ARRAY(ALL).
+    The parser should skip subscripts since the formula is the same regardless of index.
+    """
+
+    def test_subscript_in_target_with_space(self) -> None:
+        """Parse COMPUTE with subscript in target variable (space before paren)."""
+        symbols = SymbolTable()
+        symbols.define("VALUE-AMOUNT", "9(7)V99")
+        symbols.define("COUNTER", "9(2)")
+        symbols.define("INPUT-1", "9(5)V99")
+
+        parser = CobolComputeParser(symbols)
+        result = parser.parse("COMPUTE VALUE-AMOUNT (COUNTER) = INPUT-1 * 2.")
+
+        assert result.target == "VALUE-AMOUNT"
+        from verify_cbl.ir import RoundingOp, BinaryOp
+        assert isinstance(result.expression, RoundingOp)
+        assert isinstance(result.expression.operand, BinaryOp)
+
+    def test_subscript_in_target_no_space(self) -> None:
+        """Parse COMPUTE with subscript in target variable (no space)."""
+        symbols = SymbolTable()
+        symbols.define("VALUE-AMOUNT", "9(7)V99")
+        symbols.define("COUNTER", "9(2)")
+        symbols.define("INPUT-1", "9(5)V99")
+
+        parser = CobolComputeParser(symbols)
+        result = parser.parse("COMPUTE VALUE-AMOUNT(COUNTER) = INPUT-1 * 2.")
+
+        assert result.target == "VALUE-AMOUNT"
+        from verify_cbl.ir import RoundingOp, BinaryOp
+        assert isinstance(result.expression, RoundingOp)
+        assert isinstance(result.expression.operand, BinaryOp)
+
+    def test_subscript_in_expression(self) -> None:
+        """Parse COMPUTE with subscript in expression variable."""
+        symbols = SymbolTable()
+        symbols.define("RESULT", "9(7)V99")
+        symbols.define("BUFFER-ARRAY", "9(5)V99")
+        symbols.define("INDEX", "9(2)")
+
+        parser = CobolComputeParser(symbols)
+        result = parser.parse("COMPUTE RESULT = BUFFER-ARRAY(INDEX) * 0.10.")
+
+        assert result.target == "RESULT"
+        from verify_cbl.ir import RoundingOp, BinaryOp
+        assert isinstance(result.expression, RoundingOp)
+        assert isinstance(result.expression.operand, BinaryOp)
+
+    def test_subscript_all_keyword(self) -> None:
+        """Parse COMPUTE with subscript containing ALL keyword."""
+        symbols = SymbolTable()
+        symbols.define("PAYMENT", "9(9)V99")
+        symbols.define("VALUE-AMOUNT", "9(7)V99")
+        symbols.define("INTEREST", "9V9(6)")
+
+        parser = CobolComputeParser(symbols)
+        result = parser.parse("COMPUTE PAYMENT = VALUE-AMOUNT(ALL) * INTEREST.")
+
+        assert result.target == "PAYMENT"
+        from verify_cbl.ir import RoundingOp, BinaryOp
+        assert isinstance(result.expression, RoundingOp)
+        assert isinstance(result.expression.operand, BinaryOp)
+
+    def test_subscript_numeric_literal(self) -> None:
+        """Parse COMPUTE with numeric subscript."""
+        symbols = SymbolTable()
+        symbols.define("RESULT", "9(7)V99")
+        symbols.define("ARRAY-VAR", "9(5)V99")
+
+        parser = CobolComputeParser(symbols)
+        result = parser.parse("COMPUTE RESULT = ARRAY-VAR(1) + ARRAY-VAR(2).")
+
+        assert result.target == "RESULT"
+        from verify_cbl.ir import RoundingOp, BinaryOp
+        assert isinstance(result.expression, RoundingOp)
+        assert isinstance(result.expression.operand, BinaryOp)
+
+    def test_subscript_with_function(self) -> None:
+        """Parse COMPUTE with subscript inside FUNCTION call."""
+        symbols = SymbolTable()
+        symbols.define("VALUE-AMOUNT", "9(7)V99")
+        symbols.define("COUNTER", "9(2)")
+        symbols.define("INPUT-1", "X(10)")  # Alphanumeric for NUMVAL input
+
+        parser = CobolComputeParser(symbols)
+        result = parser.parse(
+            "COMPUTE VALUE-AMOUNT (COUNTER) = FUNCTION NUMVAL(INPUT-1)."
+        )
+
+        assert result.target == "VALUE-AMOUNT"
+        from verify_cbl.ir import FunctionCall, RoundingOp
+        assert isinstance(result.expression, RoundingOp)
+        assert isinstance(result.expression.operand, FunctionCall)
+        assert result.expression.operand.function_name == "NUMVAL"
+
+    def test_multiple_subscripts_in_expression(self) -> None:
+        """Parse COMPUTE with multiple subscripted variables."""
+        symbols = SymbolTable()
+        symbols.define("RESULT", "9(9)V99")
+        symbols.define("ARR-A", "9(5)V99")
+        symbols.define("ARR-B", "9(5)V99")
+
+        parser = CobolComputeParser(symbols)
+        result = parser.parse("COMPUTE RESULT = ARR-A(1) + ARR-B(2) + ARR-A(3).")
+
+        assert result.target == "RESULT"
+        from verify_cbl.ir import RoundingOp, BinaryOp
+        assert isinstance(result.expression, RoundingOp)
+        # ARR-A(1) + ARR-B(2) + ARR-A(3) should parse as ((A+B)+A)
+        assert isinstance(result.expression.operand, BinaryOp)
+
+    def test_nested_subscript_expression(self) -> None:
+        """Parse subscript containing arithmetic expression."""
+        symbols = SymbolTable()
+        symbols.define("RESULT", "9(7)V99")
+        symbols.define("DATA-ARRAY", "9(5)V99")
+        symbols.define("I", "9(2)")
+
+        parser = CobolComputeParser(symbols)
+        # Subscript like (I + 1) should be skipped
+        result = parser.parse("COMPUTE RESULT = DATA-ARRAY(I + 1) * 2.")
+
+        assert result.target == "RESULT"
+        from verify_cbl.ir import RoundingOp, BinaryOp
+        assert isinstance(result.expression, RoundingOp)
+        assert isinstance(result.expression.operand, BinaryOp)

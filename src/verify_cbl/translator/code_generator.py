@@ -52,6 +52,54 @@ public class {class_name} {{
     }}
 
 {paragraph_methods}
+
+    // =========================================================================
+    // COBOL INTRINSIC FUNCTION HELPERS
+    // =========================================================================
+
+    /**
+     * FUNCTION NUMVAL - Convert string to BigDecimal (pass-through for already numeric values).
+     */
+    private BigDecimal functionNumval(BigDecimal value) {{
+        return value;
+    }}
+
+    /**
+     * FUNCTION ANNUITY - Annuity factor for loan calculations.
+     * Formula: rate * (1 + rate)^periods / ((1 + rate)^periods - 1)
+     *
+     * @param rate The periodic interest rate
+     * @param periods The number of payment periods (as int)
+     * @return The annuity factor
+     */
+    private BigDecimal annuityFactor(BigDecimal rate, int periods) {{
+        if (rate.compareTo(BigDecimal.ZERO) == 0) {{
+            return BigDecimal.ZERO;
+        }}
+        BigDecimal onePlusRate = BigDecimal.ONE.add(rate);
+        BigDecimal power = onePlusRate.pow(periods);
+        return rate.multiply(power).divide(
+            power.subtract(BigDecimal.ONE), 20, RoundingMode.HALF_UP
+        );
+    }}
+
+    /**
+     * FUNCTION PRESENT-VALUE - Present value of future cash flows.
+     * Formula: sum(value[i] / (1 + rate)^i) for each period
+     *
+     * @param rate The discount rate
+     * @param values The future cash flows
+     * @return The present value
+     */
+    private BigDecimal presentValue(BigDecimal rate, BigDecimal... values) {{
+        BigDecimal onePlusRate = BigDecimal.ONE.add(rate);
+        BigDecimal total = BigDecimal.ZERO;
+        for (int i = 0; i < values.length; i++) {{
+            BigDecimal discount = onePlusRate.pow(i + 1);
+            total = total.add(values[i].divide(discount, 20, RoundingMode.HALF_UP));
+        }}
+        return total;
+    }}
 }}
 '''
 

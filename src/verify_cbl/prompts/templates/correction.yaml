@@ -68,6 +68,13 @@ fix_instructions:
     NEVER use .pow() with BigDecimal argument - it only takes int!
     End with: .setScale({scale}, {rounding_mode})
 
+    COBOL FUNCTION PATTERNS:
+    • FUNCTION NUMVAL(x): Just use the variable! → varName.setScale(...)
+      ⚠️ DO NOT use new BigDecimal(x.toString()) - the variable is already BigDecimal!
+    • FUNCTION ANNUITY(rate, periods): Calculate annuity factor inline
+      Formula: rate * (1+rate)^n / ((1+rate)^n - 1)
+    • FUNCTION ABS(x): Use .abs() → delta.abs().setScale(...)
+
   PENNY_DRIFT: |
     FIX: The expression produces different results!
     1. Check ALL operators match COBOL (+ - * /)
@@ -96,10 +103,17 @@ targeted_correction: |
 
   {var_mapping}
 
-  CRITICAL: Output ONE SINGLE STATEMENT - no intermediate variables!
+  CRITICAL: Usually output ONE SINGLE STATEMENT - no intermediate variables!
+  ⚠️ EXCEPTION: FUNCTION ANNUITY may use intermediate variables due to complex formula.
 
   CORRECT PATTERNS:
   • Simple: a.divide(b, 20, RoundingMode.HALF_UP).setScale({scale}, {rounding_mode});
   • Nested division: a.subtract(b).divide(c, 20, RoundingMode.HALF_UP).divide(d.divide(new BigDecimal("12"), 20, RoundingMode.HALF_UP), 20, RoundingMode.HALF_UP).setScale({scale}, {rounding_mode});
 
-  Output ONLY ONE corrected Java statement (NO intermediate variables):
+  COBOL FUNCTION PATTERNS:
+  • FUNCTION NUMVAL(x): varName.setScale({scale}, {rounding_mode});
+    ⚠️ DO NOT use .toString() or new BigDecimal(x.toString())!
+  • FUNCTION ANNUITY((rate/12) periods): See formula below
+  • FUNCTION ABS(x): varName.abs().setScale({scale}, {rounding_mode});
+
+  Output the corrected Java statement:
