@@ -25,7 +25,13 @@ from verify_cbl.agent.results import TranslationAttempt, TranslationResult
 from verify_cbl.agent.state import AgentState
 from verify_cbl.engine import HybridEngine
 from verify_cbl.ir import NumericType, RangeConstraint, RoundingMode, RoundingOp, Variable
-from verify_cbl.parsers import CobolComputeParser, JavaMathParser, JavaSymbolTable, SymbolTable
+from verify_cbl.parsers import (
+    BigDecimalSimplifier,
+    CobolComputeParser,
+    JavaMathParser,
+    JavaSymbolTable,
+    SymbolTable,
+)
 from verify_cbl.reporting import VerificationResult
 from verify_cbl.utils.naming import cobol_to_java_name as _cobol_to_java
 from verify_cbl.utils.pic_utils import get_target_scale
@@ -106,6 +112,7 @@ class MigrationAgent:
             fuzzing_iterations=fuzzing_iterations,
         )
         self.verifier = HybridEngine(config)
+        self._simplifier = BigDecimalSimplifier()
 
         self._state = AgentState.GENERATING
         self._callbacks: list[callable] = []
@@ -670,6 +677,8 @@ class MigrationAgent:
     def _simplify_bigdecimal_calls(self, code: str) -> str:
         """Simplify BigDecimal method calls to arithmetic notation.
 
+        Delegates to BigDecimalSimplifier for the actual conversion.
+
         Handles chained calls like: a.add(b).add(c).multiply(d)
         Converts to: ((a + b) + c) * d
 
@@ -677,208 +686,20 @@ class MigrationAgent:
         - BigDecimal.valueOf(x) → x
         - new BigDecimal(String.valueOf(x)) → x
         """
-        # Remove .setScale(...) calls first (handle nested parens)
-        code = self._remove_setscale(code)
-
-        # Handle BigDecimal constants: ONE, ZERO, TEN
-        code = re.sub(r'\bBigDecimal\.ONE\b', '1', code)
-        code = re.sub(r'\bBigDecimal\.ZERO\b', '0', code)
-        code = re.sub(r'\bBigDecimal\.TEN\b', '10', code)
-
-        # Handle new BigDecimal("literal") → literal
-        # This must be done BEFORE method call processing
-        code = re.sub(r'new\s+BigDecimal\s*\(\s*"([^"]+)"\s*\)', r'\1', code)
-
-        # Handle BigDecimal.valueOf(x) → x
-        # This is common when LLM tries to convert integer variables to BigDecimal
-        code = re.sub(r'BigDecimal\.valueOf\s*\(\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\)', r'\1', code)
-
-        # Handle new BigDecimal(String.valueOf(x)) → x
-        code = re.sub(
-            r'new\s+BigDecimal\s*\(\s*String\.valueOf\s*\(\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\)\s*\)',
-            r'\1',
-            code
-        )
-
-        # Handle new BigDecimal(x) for variable names → x
-        # (but not for string literals like new BigDecimal("0.5"))
-        code = re.sub(
-            r'new\s+BigDecimal\s*\(\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\)',
-            r'\1',
-            code
-        )
-
-        # Extract value from new BigDecimal("x") or just "x" or x
-        def extract_value(arg_str: str) -> str:
-            """Extract the actual value from BigDecimal constructor or literal.
-
-            Also handles multi-parameter calls like divide(b, 10, RoundingMode.HALF_UP)
-            by extracting only the first parameter.
-            """
-            arg_str = arg_str.strip()
-
-            # Handle multi-parameter case: extract only first param
-            # e.g., "b, 10, RoundingMode.HALF_UP" → "b"
-            # But be careful with nested parens like "new BigDecimal(x), 10"
-            if ',' in arg_str:
-                # Find first comma that's not inside parentheses
-                depth = 0
-                for i, ch in enumerate(arg_str):
-                    if ch == '(':
-                        depth += 1
-                    elif ch == ')':
-                        depth -= 1
-                    elif ch == ',' and depth == 0:
-                        arg_str = arg_str[:i].strip()
-                        break
-
-            # new BigDecimal("0.005") -> 0.005
-            bd_match = re.search(r'new\s+BigDecimal\s*\(\s*"([^"]+)"\s*\)', arg_str)
-            if bd_match:
-                return bd_match.group(1)
-            # Just a quoted string "0.005" -> 0.005
-            if arg_str.startswith('"') and arg_str.endswith('"'):
-                return arg_str[1:-1]
-            # Handle var.intValue() -> var (for .pow() arguments)
-            int_value_match = re.match(r'([a-zA-Z_][a-zA-Z0-9_]*)\.intValue\s*\(\s*\)', arg_str)
-            if int_value_match:
-                return int_value_match.group(1)
-            # Variable name or number
-            return arg_str
-
-        def find_method_call(code: str, method: str) -> tuple | None:
-            """Find a method call like .add(...) handling nested parentheses."""
-            pattern = f'.{method}('
-            pos = code.find(pattern)
-            if pos == -1:
-                return None
-
-            # Find the start of the receiver (word before .method or expression ending with ))
-            receiver_end = pos
-            if receiver_end > 0:
-                if code[receiver_end - 1] == ')':
-                    # Find matching open paren
-                    depth = 1
-                    i = receiver_end - 2
-                    while i >= 0 and depth > 0:
-                        if code[i] == ')':
-                            depth += 1
-                        elif code[i] == '(':
-                            depth -= 1
-                        i -= 1
-                    receiver_start = i + 1
-                else:
-                    # Find word start
-                    i = receiver_end - 1
-                    while i >= 0 and (code[i].isalnum() or code[i] == '_'):
-                        i -= 1
-                    receiver_start = i + 1
-            else:
-                return None
-
-            # Find the argument (content inside parens, handling nesting)
-            arg_start = pos + len(pattern)
-            depth = 1
-            i = arg_start
-            while i < len(code) and depth > 0:
-                if code[i] == '(':
-                    depth += 1
-                elif code[i] == ')':
-                    depth -= 1
-                i += 1
-            if depth != 0:
-                return None
-
-            arg_end = i - 1  # Position of closing paren
-            receiver = code[receiver_start:receiver_end]
-            argument = code[arg_start:arg_end]
-
-            return (receiver_start, i, receiver, argument)
-
-        def simplify_expression(expr: str) -> str:
-            """Recursively simplify a BigDecimal expression to arithmetic."""
-            # First, remove any remaining setScale calls
-            expr = self._remove_setscale(expr)
-
-            # Handle BigDecimal constants
-            expr = re.sub(r'\bBigDecimal\.ONE\b', '1', expr)
-            expr = re.sub(r'\bBigDecimal\.ZERO\b', '0', expr)
-            expr = re.sub(r'\bBigDecimal\.TEN\b', '10', expr)
-
-            # Handle new BigDecimal("x") → x
-            expr = re.sub(r'new\s+BigDecimal\s*\(\s*"([^"]+)"\s*\)', r'\1', expr)
-
-            # Handle BigDecimal.valueOf(x) → x
-            expr = re.sub(r'BigDecimal\.valueOf\s*\(\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\)', r'\1', expr)
-
-            # Iteratively process method calls
-            prev_expr = ""
-            for _ in range(20):
-                if expr == prev_expr:
-                    break
-                prev_expr = expr
-
-                for method, op in [('add', '+'), ('subtract', '-'), ('multiply', '*'), ('divide', '/')]:
-                    result = find_method_call(expr, method)
-                    if result:
-                        start, end, receiver, argument = result
-                        # RECURSIVELY simplify the argument first
-                        arg_simplified = simplify_expression(argument)
-                        arg_value = extract_value(arg_simplified)
-                        replacement = f'({receiver} {op} {arg_value})'
-                        expr = expr[:start] + replacement + expr[end:]
-                        break
-
-            return expr
-
-        # Process method calls iteratively until stable
-        prev_code = ""
-        max_iterations = 20
-
-        for _ in range(max_iterations):
-            if code == prev_code:
-                break
-            prev_code = code
-
-            # Try each method type (pow → ** for exponentiation)
-            for method, op in [('add', '+'), ('subtract', '-'), ('multiply', '*'), ('divide', '/'), ('pow', '**')]:
-                result = find_method_call(code, method)
-                if result:
-                    start, end, receiver, argument = result
-                    # RECURSIVELY simplify BOTH receiver and argument
-                    receiver_simplified = simplify_expression(receiver)
-                    arg_simplified = simplify_expression(argument)
-                    arg_value = extract_value(arg_simplified)
-                    # Wrap in parens to preserve order of operations
-                    replacement = f'({receiver_simplified} {op} {arg_value})'
-                    code = code[:start] + replacement + code[end:]
-                    break  # Restart the loop with updated code
-
-        return code
+        result = self._simplifier.simplify(code)
+        return result.simplified_code
 
     def _remove_setscale(self, code: str) -> str:
-        """Remove .setScale(...) calls, handling nested parentheses."""
-        while True:
-            match = re.search(r'\.setScale\s*\(', code)
-            if not match:
-                break
-            # Find matching closing paren
-            start = match.start()
-            paren_start = match.end() - 1
-            depth = 1
-            i = paren_start + 1
-            while i < len(code) and depth > 0:
-                if code[i] == '(':
-                    depth += 1
-                elif code[i] == ')':
-                    depth -= 1
-                i += 1
-            # Remove from .setScale to closing paren
-            code = code[:start] + code[i:]
-        return code
+        """Remove .setScale(...) calls, handling nested parentheses.
+
+        Delegates to BigDecimalSimplifier.
+        """
+        return self._simplifier._remove_setscale(code)
 
     def _clean_llm_output(self, output: str) -> str:
         """Clean up LLM output to extract only the Java code.
+
+        Delegates to BigDecimalSimplifier.
 
         LLMs sometimes include:
         - COBOL statements echoed back
@@ -888,41 +709,12 @@ class MigrationAgent:
 
         This function extracts just the Java BigDecimal statement.
         """
-        if not output:
-            return output
-
-        # Remove markdown code blocks
-        output = re.sub(r'```(?:java)?\n?', '', output)
-        output = re.sub(r'```', '', output)
-
-        # If output contains → (arrow), take only the Java part (after arrow)
-        if '→' in output:
-            parts = output.split('→')
-            output = parts[-1].strip()
-
-        # If output contains "BigDecimal", extract just that line
-        lines = output.strip().split('\n')
-        java_lines = []
-        for line in lines:
-            line = line.strip()
-            # Skip lines that look like COBOL (start with COMPUTE, contain WS-)
-            if line.upper().startswith('COMPUTE'):
-                continue
-            # Keep lines that look like Java
-            if 'BigDecimal' in line or line.startswith('//') or not line:
-                java_lines.append(line)
-            elif java_lines and (line.startswith('.') or line.startswith(')')):
-                # Continuation of previous line
-                java_lines[-1] += ' ' + line
-
-        # If we found Java lines, use them; otherwise return cleaned original
-        if java_lines:
-            output = '\n'.join(java_lines)
-
-        return output.strip()
+        return self._simplifier.clean_llm_output(output)
 
     def _fix_pow_with_variable(self, java_code: str, cobol_vars: str) -> str:
         """Fix .pow(variable) patterns - BigDecimal.pow() only takes int.
+
+        Delegates to BigDecimalSimplifier.
 
         For integer COBOL variables (PIC 9(n) without V), converts:
         - .pow(years) → .pow(years.intValue())
@@ -930,22 +722,8 @@ class MigrationAgent:
 
         This is a common LLM mistake when translating COBOL exponentiation.
         """
-        if ".pow(" not in java_code:
-            return java_code
-
-        # Find all .pow(something) patterns where 'something' is a variable name
-        pow_pattern = r'\.pow\s*\(\s*([a-zA-Z][a-zA-Z0-9_]*)\s*\)'
-
-        def replace_pow(match):
-            var_name = match.group(1)
-            # Check if it's already an intValue() call or a literal number
-            if var_name == "intValue" or var_name.isdigit():
-                return match.group(0)  # Leave as-is
-            # Convert to .pow(var.intValue())
-            return f".pow({var_name}.intValue())"
-
-        fixed_code = re.sub(pow_pattern, replace_pow, java_code)
-        return fixed_code
+        # Note: cobol_vars is kept for API compatibility but not used
+        return self._simplifier.fix_pow_with_variable(java_code)
 
     def _cobol_to_java_name(self, cobol_name: str) -> str:
         """Convert COBOL name to Java camelCase.

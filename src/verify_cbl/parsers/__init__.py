@@ -14,6 +14,11 @@ from verify_cbl.parsers.cobol import (
     SymbolTable,
     VariableInfo,
 )
+from verify_cbl.parsers.bigdecimal_simplifier import (
+    BigDecimalSimplifier,
+    SimplificationResult,
+    SimplifierConfig,
+)
 from verify_cbl.parsers.java import (
     JavaAssignment,
     JavaMathParser,
@@ -24,6 +29,10 @@ from verify_cbl.parsers.java import (
 )
 
 __all__ = [
+    # BigDecimal Simplifier
+    "BigDecimalSimplifier",
+    "SimplificationResult",
+    "SimplifierConfig",
     # COBOL
     "CobolComputeParser",
     "CobolParseError",
