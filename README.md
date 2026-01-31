@@ -42,78 +42,21 @@
 
 ## System Architecture
 
-### High-Level Pipeline
-
-```mermaid
-flowchart TB
-    subgraph Input
-        A[COBOL Source] --> B[DATA DIVISION Scanner]
-        A --> C[PROCEDURE DIVISION Parser]
-    end
-
-    subgraph IR["Intermediate Representation"]
-        B --> D[SymbolTable]
-        C --> E[Expression Tree]
-    end
-
-    subgraph Agent["MigrationAgent"]
-        E --> F[LLM Prompt Generation]
-        F --> G[Java Code Generation]
-        G --> H[BigDecimal Simplifier]
-    end
-
-    subgraph Verification["HybridEngine"]
-        H --> I{Z3 SMT Solver}
-        I -->|timeout| J[Monte Carlo Fuzzing]
-        I -->|proof| K[VerificationResult]
-        J --> K
-    end
-
-    subgraph Feedback["Self-Correction Loop"]
-        K -->|drift detected| L[Error Diagnosis]
-        L --> F
-    end
-
-    K -->|equivalent| M[Verified Java Output]
-```
-
-### Verification Engine Detail
-
 ```mermaid
 flowchart LR
-    subgraph Z3["Z3 SMT Solver"]
-        A[COBOL IR] --> B[Z3 Real Arithmetic]
-        C[Java IR] --> B
-        B --> D{SAT Check}
-        D -->|UNSAT| E[Proven Equivalent]
-        D -->|SAT| F[Counter-Example]
-        D -->|UNKNOWN| G[Timeout]
-    end
-
-    subgraph Fuzzing["Monte Carlo Fallback"]
-        G --> H[100k Random Tests]
-        H --> I{All Pass?}
-        I -->|yes| J[Statistical Validation]
-        I -->|no| K[Drift Detected]
-    end
+    A[COBOL Source] --> B[Parser]
+    B --> C[IR Expression Tree]
+    C --> D[LLM Translation]
+    D --> E[Java BigDecimal]
+    E --> F{Z3 Solver}
+    F -->|equivalent| G[✓ Verified Output]
+    F -->|drift| H[Error Diagnosis]
+    H --> D
+    F -->|timeout| I[Fuzzing 100k]
+    I --> G
 ```
 
-### Agent State Machine
-
-```mermaid
-stateDiagram-v2
-    [*] --> IDLE
-    IDLE --> PARSING: translate()
-    PARSING --> GENERATING: COBOL parsed
-    PARSING --> FAILED: parse error
-    GENERATING --> VERIFYING: Java generated
-    VERIFYING --> SUCCESS: equivalent
-    VERIFYING --> DIAGNOSING: drift detected
-    DIAGNOSING --> GENERATING: retry < max
-    DIAGNOSING --> FAILED: max attempts
-    SUCCESS --> [*]
-    FAILED --> [*]
-```
+**Pipeline**: COBOL → IR → LLM → Java → Z3 verification → Output (with self-correction loop on errors)
 
 ---
 
