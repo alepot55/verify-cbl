@@ -18,8 +18,9 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from decimal import Decimal
-from enum import Enum, auto
 
+from verify_cbl.agent.errors import ErrorCategory
+from verify_cbl.agent.diagnostics import ErrorDiagnoser
 from verify_cbl.agent.providers import LLMProvider, MockLLM
 from verify_cbl.agent.results import TranslationAttempt, TranslationResult
 from verify_cbl.agent.state import AgentState
@@ -35,21 +36,6 @@ from verify_cbl.parsers import (
 from verify_cbl.reporting import VerificationResult
 from verify_cbl.utils.naming import cobol_to_java_name as _cobol_to_java
 from verify_cbl.utils.pic_utils import get_target_scale
-
-
-class ErrorCategory(Enum):
-    """Categories of errors for targeted self-correction."""
-    SYNTAX_ERROR = auto()       # Java code doesn't parse
-    VARIABLE_NOT_FOUND = auto() # Unknown variable name
-    WRONG_ROUNDING = auto()     # Wrong RoundingMode
-    WRONG_SCALE = auto()        # Wrong decimal scale
-    WRONG_OPERATOR = auto()     # Wrong arithmetic operation
-    PENNY_DRIFT = auto()        # Generic drift (unknown cause)
-    DOUBLE_USED = auto()        # Used double/float instead of BigDecimal
-    MISSING_SETSCALE = auto()   # No setScale() call
-    MISSING_OPERAND = auto()    # LLM missed an operand from COBOL expression
-    WRONG_VARIABLE = auto()     # LLM used wrong variable name
-    CHAINED_CALCULATION = auto()  # Chained rounding with intermediate variables
 
 
 # Patterns that indicate intermediate/chained calculation variables
@@ -113,6 +99,7 @@ class MigrationAgent:
         )
         self.verifier = HybridEngine(config)
         self._simplifier = BigDecimalSimplifier()
+        self._diagnoser = ErrorDiagnoser()
 
         self._state = AgentState.GENERATING
         self._callbacks: list[callable] = []
@@ -1248,164 +1235,23 @@ CRITICAL:
     ) -> tuple[ErrorCategory, str, list[str]]:
         """Diagnose the error type and provide targeted suggestions.
 
+        Delegates to ErrorDiagnoser with Strategy pattern.
+
         IMPORTANT: First checks for SEMANTIC errors (missing operands, wrong variables)
         before assuming rounding issues.
 
         Returns: (category, message, suggestions)
         """
-        has_rounded = "ROUNDED" in cobol_statement.upper()
-        expected_mode = "HALF_UP" if has_rounded else "DOWN"
-
-        # Parse error - usually variable not found
-        if parse_error:
-            # Extract available variables for better error message
-            cobol_vars = self._extract_cobol_vars_from_expression(cobol_statement)
-            available_vars = ", ".join(sorted(cobol_vars)) if cobol_vars else "check COBOL statement"
-
-            # Check for variable not found pattern
-            var_match = re.search(r"[Vv]ariable ['\"]?(\w+)['\"]? not found", parse_error)
-            if var_match:
-                var_name = var_match.group(1)
-                return (
-                    ErrorCategory.VARIABLE_NOT_FOUND,
-                    f"Variable '{var_name}' does not exist - DO NOT invent names!",
-                    [
-                        f"ONLY use these variables: {available_vars}",
-                        "Use Java camelCase: WS-VAL-A → valA, WS-VAL-B → valB",
-                        f"'{var_name}' is NOT a valid variable name",
-                        "DO NOT add 'Copy', 'Temp', or other suffixes",
-                    ],
-                )
-            return (
-                ErrorCategory.SYNTAX_ERROR,
-                f"Java parse error: {parse_error}",
-                [
-                    "Check syntax: ensure proper BigDecimal method chains",
-                    "Example: amount.multiply(rate).setScale(2, RoundingMode.DOWN)",
-                ],
-            )
-
-        # =================================================================
-        # SEMANTIC ANALYSIS: Check for missing operands or wrong variables
-        # =================================================================
-        cobol_vars = self._extract_cobol_vars_from_expression(cobol_statement)
-        java_vars = self._extract_java_vars_from_code(java_code)
-
-        # Find variables in COBOL but not in Java (MISSING OPERAND)
-        missing_vars = cobol_vars - java_vars
-        if missing_vars:
-            # Convert back to COBOL format for display
-            missing_display = []
-            for var in missing_vars:
-                # Try to find original COBOL name
-                for match in re.finditer(r"\b([A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*)\b", cobol_statement.upper()):
-                    orig = match.group(1)
-                    norm = orig.lower().replace("-", "")
-                    if norm.startswith("ws"):
-                        norm = norm[2:]
-                    if norm == var:
-                        missing_display.append(orig)
-                        break
-
-            return (
-                ErrorCategory.MISSING_OPERAND,
-                f"Missing operand(s) from COBOL expression: {', '.join(missing_display)}",
-                [
-                    f"COBOL expression uses: {', '.join(sorted(cobol_vars))}",
-                    f"Java code only has: {', '.join(sorted(java_vars))}",
-                    f"ADD the missing variable(s): {', '.join(missing_display)}",
-                    "Example: a.multiply(b).multiply(c) for A * B * C",
-                ],
-            )
-
-        # Find variables in Java but not in COBOL (WRONG VARIABLE)
-        # Exclude the target variable (left of =)
-        target_match = re.search(r"COMPUTE\s+([A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*)", cobol_statement.upper())
-        if target_match:
-            target = target_match.group(1).lower().replace("-", "")
-            if target.startswith("ws"):
-                target = target[2:]
-            java_vars.discard(target)  # Don't flag the target as "wrong"
-
-        wrong_vars = java_vars - cobol_vars
-        if wrong_vars:
-            return (
-                ErrorCategory.WRONG_VARIABLE,
-                f"Java uses variable(s) not in COBOL expression: {', '.join(sorted(wrong_vars))}",
-                [
-                    f"COBOL expression uses: {', '.join(sorted(cobol_vars))}",
-                    f"Check variable names carefully",
-                    "Use EXACTLY the variables from the COBOL statement",
-                ],
-            )
-
-        # =================================================================
-        # ROUNDING ANALYSIS (only if semantics are correct)
-        # =================================================================
         # Check for chained calculation scenario
         is_chained, chained_vars = self._is_chained_calculation(cobol_statement)
 
-        if verification_result and verification_result.counter_example:
-            ce = verification_result.counter_example
-            drift = ce.difference
-
-            # Large drift often indicates wrong operator or missing operation
-            if abs(drift) > Decimal("1"):
-                return (
-                    ErrorCategory.WRONG_OPERATOR,
-                    f"Large drift ({drift}) suggests wrong operator or missing operation",
-                    [
-                        "Check operator: + for ADD, - for SUBTRACT, * for MULTIPLY, / for DIVIDE",
-                        "Verify all terms from COBOL expression are included",
-                    ],
-                )
-
-            # For chained calculations with small drift, provide specific guidance
-            if is_chained and abs(drift) < Decimal("0.1"):
-                return (
-                    ErrorCategory.CHAINED_CALCULATION,
-                    f"Chained calculation drift ({drift}) - uses intermediate variables: {', '.join(chained_vars[:3])}",
-                    [
-                        "This expression uses variables from PREVIOUS calculations",
-                        "Use HIGH intermediate precision: .divide(x, 20, RoundingMode.HALF_UP)",
-                        f"Apply final rounding: .setScale(2, RoundingMode.{expected_mode})",
-                        "Ensure operator order matches COBOL exactly",
-                    ],
-                )
-
-            # Small drift - could still be operator order issue
-            if abs(drift) < Decimal("0.1"):
-                return (
-                    ErrorCategory.WRONG_ROUNDING,
-                    f"Small drift ({drift}) indicates rounding issue",
-                    [
-                        f"COBOL {'uses ROUNDED' if has_rounded else 'does NOT use ROUNDED'}",
-                        f"Must use RoundingMode.{expected_mode}",
-                        "Ensure .setScale() is at the END of the chain",
-                        "Check operator order: A * B * C → a.multiply(b).multiply(c)",
-                    ],
-                )
-
-        # Generic penny drift - also check for chained calculation
-        if is_chained:
-            return (
-                ErrorCategory.CHAINED_CALCULATION,
-                f"Chained calculation with intermediate variables: {', '.join(chained_vars[:3])}",
-                [
-                    "This uses previously rounded variables",
-                    f"Use RoundingMode.{expected_mode} for final setScale",
-                    "Use HIGH precision (20) for intermediate divisions",
-                ],
-            )
-
-        return (
-            ErrorCategory.PENNY_DRIFT,
-            "Verification failed - expressions not equivalent",
-            [
-                f"Use RoundingMode.{expected_mode}",
-                "Ensure .setScale() is applied correctly",
-                "Check operator order matches COBOL (left-to-right)",
-            ],
+        return self._diagnoser.diagnose_tuple(
+            java_code=java_code,
+            cobol_statement=cobol_statement,
+            parse_error=parse_error,
+            verification_result=verification_result,
+            is_chained=is_chained,
+            chained_vars=chained_vars,
         )
 
     def _build_targeted_prompt(
