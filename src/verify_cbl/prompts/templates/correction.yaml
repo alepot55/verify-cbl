@@ -1,0 +1,105 @@
+# Targeted correction prompts based on error category
+# Variables available: cobol, var_mapping, scale, rounding_mode, has_rounded,
+#                      target_name, target_pic, error_message, previous_code
+
+# Error-specific fix instructions by ErrorCategory
+fix_instructions:
+  VARIABLE_NOT_FOUND: |
+    FIX: You made a TYPO in a variable name!
+    Look at the COBOL statement and copy the variable names EXACTLY.
+    {var_mapping}
+    DO NOT change the spelling. Use copy-paste if needed.
+
+  WRONG_ROUNDING: |
+    ⚠️⚠️⚠️ WRONG ROUNDING MODE! THIS IS THE PROBLEM! ⚠️⚠️⚠️
+
+    COBOL statement {has_rounded_text} keyword!
+    {rounding_instruction}
+
+    YOU MUST CHANGE THE FINAL setScale TO:
+    .setScale({scale}, {rounding_mode})
+
+    {rounding_example}
+
+    NOTE: Intermediate .divide() can use HALF_UP for precision, but FINAL .setScale() MUST use {rounding_mode}!
+
+  DOUBLE_USED: |
+    FIX: You used double/float which loses precision!
+    Replace: double x = a / b;
+    With: BigDecimal x = a.divide(b, 20, RoundingMode.HALF_UP).setScale({scale}, {rounding_mode});
+    NEVER use .doubleValue() or primitive division!
+
+  MISSING_SETSCALE: |
+    FIX: Missing setScale() at the end!
+    Add: .setScale({scale}, {rounding_mode}) at the END of your expression.
+
+  WRONG_SCALE: |
+    FIX: WRONG SCALE in setScale()!
+    TARGET variable is {target_name} with PIC {target_pic} → scale = {scale}
+    DO NOT use scale from other variables!
+    CHANGE TO: .setScale({scale}, {rounding_mode})
+    The scale MUST be {scale} (from target variable's PIC), NOT from input variables!
+
+  WRONG_OPERATOR: |
+    FIX: Check the COBOL expression operators!
+    Read the COBOL statement carefully:
+    {cobol}
+    Match each operator: + → .add(), - → .subtract(), * → .multiply(), / → .divide()
+
+  MISSING_OPERAND: |
+    FIX: You're missing variables from the expression!
+    Count the variables in COBOL and make sure Java has ALL of them.
+    {var_mapping}
+
+  WRONG_VARIABLE: |
+    FIX: You used WRONG VARIABLES! Look at THIS specific COBOL statement:
+    {cobol}
+
+    Translate ONLY this statement - do NOT use variables from other statements!
+    If the expression is just a literal (like "= 1."), output: new BigDecimal("1").setScale(...)
+    {var_mapping}
+
+    Output ONE SINGLE STATEMENT using ONLY the variables shown above.
+
+  SYNTAX_ERROR: |
+    FIX: Java syntax error!
+    For division: a.divide(b, 20, RoundingMode.HALF_UP) - NOT a/b or a.doubleValue()/b
+    For literals: new BigDecimal("12") - NOT just 12
+    NEVER use .pow() with BigDecimal argument - it only takes int!
+    End with: .setScale({scale}, {rounding_mode})
+
+  PENNY_DRIFT: |
+    FIX: The expression produces different results!
+    1. Check ALL operators match COBOL (+ - * /)
+    2. Check order: A - B - C = a.subtract(b).subtract(c) NOT a.subtract(b.subtract(c))
+    3. End with .setScale({scale}, {rounding_mode})
+
+  CHAINED_CALCULATION: |
+    NOTE: This uses INTERMEDIATE VARIABLES (WS-STEP-*, WS-TEMP-*, etc.)
+    These variables were ALREADY ROUNDED in previous computations.
+    1. Use HIGH intermediate precision: .divide(x, 20, RoundingMode.HALF_UP)
+    2. Apply final rounding: .setScale({scale}, {rounding_mode})
+    3. Match operator order EXACTLY with COBOL
+    4. Small drift (< 0.05) may be acceptable due to chained rounding.
+
+# Main targeted correction prompt template
+targeted_correction: |
+  YOUR CODE FAILED. FIX IT.
+
+  COBOL: {cobol}
+
+  YOUR WRONG CODE:
+  {previous_code}
+
+  ERROR: {error_message}
+  {fix_instruction}
+
+  {var_mapping}
+
+  CRITICAL: Output ONE SINGLE STATEMENT - no intermediate variables!
+
+  CORRECT PATTERNS:
+  • Simple: a.divide(b, 20, RoundingMode.HALF_UP).setScale({scale}, {rounding_mode});
+  • Nested division: a.subtract(b).divide(c, 20, RoundingMode.HALF_UP).divide(d.divide(new BigDecimal("12"), 20, RoundingMode.HALF_UP), 20, RoundingMode.HALF_UP).setScale({scale}, {rounding_mode});
+
+  Output ONLY ONE corrected Java statement (NO intermediate variables):

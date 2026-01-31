@@ -1,0 +1,74 @@
+# Initial generation prompts for COBOL to Java translation
+# Variables available: cobol, var_mapping, rounded_warning, scale, rounding_mode, has_rounded
+
+# Warning templates for ROUNDED/non-ROUNDED statements
+rounded_warning_with_rounded: |
+  ⚠️ ROUNDED KEYWORD DETECTED → Use RoundingMode.HALF_UP for final setScale()
+     Pattern: .setScale({scale}, RoundingMode.HALF_UP)
+
+rounded_warning_without_rounded: |
+  ⚠️⚠️⚠️ NO ROUNDED KEYWORD → Use RoundingMode.DOWN (TRUNCATION) for final setScale()
+     Pattern: .setScale({scale}, RoundingMode.DOWN)
+     THIS IS CRITICAL: Without ROUNDED, COBOL truncates decimals, it does NOT round!
+
+# Main generation prompt template
+initial_translation: |
+  Translate THIS SINGLE COBOL statement to Java BigDecimal.
+
+  COBOL STATEMENT TO TRANSLATE:
+  {cobol}
+
+  {var_mapping}
+  {rounded_warning}
+
+  CRITICAL RULES:
+  1. Output ONE SINGLE STATEMENT - NO intermediate variables!
+  2. Use ONLY the variables from the COBOL expression
+  3. For EXPONENTIATION (**): Use .pow(var.intValue()) for integer exponents
+  4. NEVER use .doubleValue() - causes precision loss
+  5. FINAL .setScale() MUST use {rounding_mode} ({rounded_note})
+
+  PATTERNS:
+  • Add: a.add(b)
+  • Subtract: a.subtract(b)
+  • Multiply: a.multiply(b)
+  • Divide: a.divide(b, 20, RoundingMode.HALF_UP)  ← intermediate precision
+  • Exponent: base.pow(exp.intValue())  ← for COBOL ** operator
+  • Literal: new BigDecimal("12") or BigDecimal.ONE for 1
+  • FINAL: .setScale({scale}, {rounding_mode})  ← {rounds_or_truncates}
+
+  EXAMPLES FOR {rounded_label}:
+  • Division {with_without} ROUNDED:
+    COMPUTE X {rounded_keyword}= A / B.
+    → BigDecimal x = a.divide(b, 20, RoundingMode.HALF_UP).setScale({scale}, {rounding_mode});
+
+  • Multiply {with_without} ROUNDED:
+    COMPUTE X {rounded_keyword}= A * B.
+    → BigDecimal x = a.multiply(b).setScale({scale}, {rounding_mode});
+
+  • Exponentiation (1 + rate) ** years:
+    COMPUTE FACTOR ROUNDED = (1 + RATE) ** YEARS.
+    → BigDecimal factor = BigDecimal.ONE.add(rate).pow(years.intValue()).setScale({scale}, {rounding_mode});
+
+  CRITICAL:
+  - FINAL setScale MUST use {rounding_mode}!
+  - Use ONLY variables that appear in the COBOL expression above!
+  - Output ONLY the Java statement, nothing else.
+
+# Error feedback retry prompt (simpler version for quick fixes)
+error_retry: |
+  COBOL to Java translation FAILED. Fix the code.
+
+  COBOL: {cobol}
+  {var_mapping}
+  {rounded_warning}
+
+  Error: {error_feedback}
+
+  RULES:
+  1. Use EXACTLY these variable names (copy-paste, NO typos!)
+  2. FINAL setScale MUST use: .setScale({scale}, {rounding_mode})
+  3. For division: a.divide(b, 20, RoundingMode.HALF_UP) then .setScale({scale}, {rounding_mode})
+  4. For literals: new BigDecimal("1") or new BigDecimal("12")
+
+  Output ONLY the Java statement:
