@@ -56,4 +56,12 @@ htmlcov/
 # OS
 .DS_Store
 Thumbs.db
-.claude/
+
+# Temporary files
+*.tmp
+*.bak
+
+# Output files
+*.java
+!tests/**/*.java
+output/
