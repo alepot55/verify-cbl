@@ -27,6 +27,16 @@ from verify_cbl.parsers.java import (
     JavaVariableInfo,
     parse_java_rounding_pattern,
 )
+from verify_cbl.parsers.statement_types import (
+    StatementType,
+    CobolStatement,
+    CobolParagraph,
+    MATH_STATEMENT_TYPES,
+)
+from verify_cbl.parsers.procedure_parser import (
+    StatementClassifier,
+    ProcedureDivisionParser,
+)
 
 __all__ = [
     # BigDecimal Simplifier
@@ -43,6 +53,11 @@ __all__ = [
     "MoveStatement",
     "SymbolTable",
     "VariableInfo",
+    # Statement Types
+    "StatementType",
+    "CobolStatement",
+    "CobolParagraph",
+    "MATH_STATEMENT_TYPES",
     # Java
     "JavaMathParser",
     "JavaParseError",

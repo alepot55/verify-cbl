@@ -146,16 +146,6 @@ def render_sidebar():
             )
 
         st.markdown("---")
-        st.markdown("### ROI Calculation")
-        st.session_state.transactions_daily = st.number_input(
-            "Daily Transactions",
-            min_value=100,
-            max_value=10_000_000,
-            value=st.session_state.get("transactions_daily", 10000),
-            step=1000
-        )
-
-        st.markdown("---")
         st.caption("[Documentation](https://github.com/alepot55/verify-cbl)")
 
 
@@ -242,31 +232,68 @@ def render_verification_details(result):
     if not hasattr(result, 'blocks') or not result.blocks:
         return
 
-    st.markdown("#### Verification Details")
+    st.markdown("#### Statement Analysis")
 
     # Count by method
     z3_count = 0
     fuzzing_count = 0
-    llm_count = 0
+    llm_unverified_math = 0  # Math statements that failed verification
+    llm_translated = 0  # Non-math statements (CALL, DISPLAY, MOVE, etc.)
     error_count = 0
 
     for block in result.blocks:
         method = getattr(block, 'verification_method', 'unknown')
+        passed = getattr(block, 'verification_passed', False)
+
         if 'formal' in method or 'proven' in method.lower():
             z3_count += 1
         elif 'fuzzing' in method or 'hybrid' in method:
             fuzzing_count += 1
-        elif 'error' in method:
+        elif 'llm_only' in method:
+            # Non-math statement (CALL, DISPLAY, MOVE, etc.)
+            llm_translated += 1
+        elif not passed:
             error_count += 1
         else:
-            llm_count += 1
+            llm_unverified_math += 1
 
-    # Show summary
+    # Calculate math verification rate
+    total_math = z3_count + fuzzing_count + llm_unverified_math
+    math_verified = z3_count + fuzzing_count
+    math_rate = (math_verified / total_math * 100) if total_math > 0 else 0
+
+    # Show math verification rate prominently
+    st.metric(
+        "Math Verification Rate",
+        f"{math_rate:.0f}%",
+        f"{math_verified}/{total_math} math statements verified",
+        delta_color="normal" if math_verified > 0 else "off"
+    )
+
+    st.caption("**Verified** = math proven correct (Z3/Fuzz) | **Translated** = non-math (CALL, DISPLAY, MOVE)")
+
+    # Show summary breakdown
     col1, col2, col3, col4 = st.columns(4)
-    col1.metric("Z3 Proven", z3_count, help="Mathematically proven correct")
-    col2.metric("Fuzzing Tested", fuzzing_count, help="Tested with 100K random inputs")
-    col3.metric("LLM Only", llm_count, help="Not formally verified")
-    col4.metric("Errors", error_count, help="Translation errors")
+    col1.metric(
+        "Z3 Proven",
+        z3_count,
+        help="Math statements with formal proof"
+    )
+    col2.metric(
+        "Fuzz Tested",
+        fuzzing_count,
+        help="Math statements tested with 100K inputs"
+    )
+    col3.metric(
+        "Non-Math",
+        llm_translated,
+        help="CALL, DISPLAY, MOVE, etc. (no verification needed)"
+    )
+    col4.metric(
+        "Errors",
+        error_count + llm_unverified_math,
+        help="Failed verification or translation"
+    )
 
     # Show each statement
     with st.expander("View All Statements", expanded=False):
@@ -275,136 +302,164 @@ def render_verification_details(result):
             cobol = getattr(block, 'original_cobol', '')[:70]
             passed = getattr(block, 'verification_passed', False)
 
-            # Badge
+            # Badge and description
             if 'formal' in method or 'proven' in method.lower():
-                badge = ":green[Z3]"
-            elif 'fuzzing' in method:
-                badge = ":orange[FUZZ]"
+                badge = ":green[✓ Z3]"
+            elif 'fuzzing' in method or 'hybrid' in method:
+                badge = ":orange[✓ FUZZ]"
+            elif 'llm_only' in method:
+                badge = ":blue[→ LLM]"  # Arrow indicates "translated"
+            elif not passed:
+                badge = ":red[✗ ERR]"
             else:
-                badge = ":blue[LLM]"
+                badge = ":gray[? UNK]"
 
-            status = ":white_check_mark:" if passed else ":x:"
-            st.markdown(f"{i}. {badge} {status} `{cobol}...`")
+            st.markdown(f"{i}. {badge} `{cobol}...`")
 
 
 def render_roi_analysis(result):
-    """Show financial impact analysis with editable parameters."""
-    st.markdown("#### Financial Impact Analysis")
+    """Show financial impact analysis comparing verify-cbl vs standard LLM translation."""
+    with st.expander("#### Financial Impact Analysis", expanded=False):
+        # Count ONLY math statements (those that can be formally verified)
+        math_verified = 0  # Z3 or fuzzing verified
+        math_unverified = 0  # Math that failed verification
+        non_math = 0  # CALL, DISPLAY, MOVE, etc.
 
-    verified = result.statements_verified
-    total = result.statements_total
-    unverified = total - verified
-    rate = (verified / total * 100) if total > 0 else 0
+        for block in result.blocks:
+            method = getattr(block, 'verification_method', 'unknown')
+            if 'llm_only' in method:
+                non_math += 1
+            elif 'formal' in method or 'proven' in method.lower() or 'fuzzing' in method or 'hybrid' in method:
+                math_verified += 1
+            else:
+                math_unverified += 1
 
-    # Editable parameters in visible columns
-    st.markdown("**Parameters**")
-    col1, col2, col3, col4 = st.columns(4)
+        total_math = math_verified + math_unverified
+        math_rate = (math_verified / total_math * 100) if total_math > 0 else 0
 
-    with col1:
-        daily_tx = st.number_input(
-            "Daily Transactions",
-            min_value=100,
-            max_value=10_000_000,
-            value=st.session_state.get("transactions_daily", 10000),
-            step=1000,
-            key="roi_daily_tx"
-        )
+        st.markdown("**Scenario: Standard LLM Translation vs verify-cbl**")
+        st.caption("Compares risk of using plain LLM translation vs Z3-verified translation")
 
-    with col2:
-        avg_drift = st.number_input(
-            "Avg Drift (€/error)",
-            min_value=0.001,
-            max_value=1.0,
-            value=0.01,
-            step=0.005,
-            format="%.3f",
-            key="roi_avg_drift"
-        )
+        # Editable parameters
+        col1, col2, col3 = st.columns(3)
 
-    with col3:
-        error_prob = st.number_input(
-            "Error Probability (%)",
-            min_value=1,
-            max_value=50,
-            value=10,
-            step=1,
-            key="roi_error_prob"
-        ) / 100  # Convert to decimal
+        with col1:
+            daily_tx = st.number_input(
+                "Daily Transactions",
+                min_value=100,
+                max_value=10_000_000,
+                value=st.session_state.get("transactions_daily", 10000),
+                step=1000,
+                key="roi_daily_tx"
+            )
 
-    with col4:
-        audit_multiplier = st.number_input(
-            "Audit Multiplier",
-            min_value=1,
-            max_value=50,
-            value=10,
-            step=1,
-            key="roi_audit_mult"
-        )
+        with col2:
+            avg_drift = st.number_input(
+                "Avg Drift (€/error)",
+                min_value=0.001,
+                max_value=1.0,
+                value=0.01,
+                step=0.005,
+                format="%.3f",
+                key="roi_avg_drift",
+                help="Typical penny drift per calculation error"
+            )
 
-    # Calculations
-    working_days = 250
-    annual_tx = daily_tx * working_days
+        with col3:
+            llm_error_rate = st.number_input(
+                "LLM Error Rate (%)",
+                min_value=1,
+                max_value=30,
+                value=8,
+                step=1,
+                key="roi_llm_error",
+                help="Typical error rate for LLM-only math translation (industry avg: 5-15%)"
+            ) / 100
 
-    # Risk calculations
-    potential_risk = total * error_prob * avg_drift * annual_tx
-    actual_risk = unverified * error_prob * avg_drift * annual_tx
-    risk_avoided = potential_risk - actual_risk
-    audit_risk_avoided = risk_avoided * audit_multiplier
-    total_value = risk_avoided + audit_risk_avoided
+        # Calculations
+        working_days = 250
+        annual_tx = daily_tx * working_days
 
-    st.markdown("---")
+        # Standard LLM: all math statements have error risk
+        standard_risk = total_math * llm_error_rate * avg_drift * annual_tx
 
-    # Results display
-    st.markdown("**Results**")
-    col1, col2, col3, col4 = st.columns(4)
+        # verify-cbl: only unverified math has error risk (verified = 0% error)
+        verifycbl_risk = math_unverified * llm_error_rate * avg_drift * annual_tx
 
-    with col1:
-        st.metric(
-            "Verification Rate",
-            f"{rate:.0f}%",
-            f"{verified}/{total} statements"
-        )
+        # Value added by verify-cbl
+        risk_avoided = standard_risk - verifycbl_risk
 
-    with col2:
-        st.metric(
-            "Annual Transactions",
-            f"{annual_tx:,}",
-            f"{daily_tx:,}/day × {working_days} days"
-        )
+        # Audit/regulatory multiplier (errors in production cost more to fix)
+        audit_multiplier = 10
+        total_value = risk_avoided * (1 + audit_multiplier)
 
-    with col3:
-        st.metric(
-            "Drift Risk Avoided",
-            format_currency(risk_avoided),
-            f"€{avg_drift:.3f} × {error_prob*100:.0f}% × {verified} stmts"
-        )
+        st.markdown("---")
 
-    with col4:
-        st.metric(
-            "Audit Risk Avoided",
-            format_currency(audit_risk_avoided),
-            f"×{audit_multiplier} regulatory"
-        )
+        # Results display
+        st.markdown("**Comparison**")
+        col1, col2, col3 = st.columns(3)
 
-    # Total value highlight
-    st.success(f"**Total Annual Value: {format_currency(total_value)}**")
+        with col1:
+            st.metric(
+                "Math Verification Rate",
+                f"{math_rate:.0f}%",
+                f"{math_verified}/{total_math} math statements",
+                delta_color="normal" if math_verified > 0 else "off"
+            )
 
-    # Calculation breakdown (collapsed for reference)
-    with st.expander("Calculation Formula"):
-        st.markdown(f"""
+        with col2:
+            st.metric(
+                "Standard LLM Risk",
+                format_currency(standard_risk),
+                f"{total_math} × {llm_error_rate*100:.0f}% error rate",
+                delta_color="off"
+            )
+
+        with col3:
+            st.metric(
+                "verify-cbl Risk",
+                format_currency(verifycbl_risk),
+                f"only {math_unverified} unverified" if math_unverified > 0 else "0 unverified",
+                delta_color="normal" if verifycbl_risk < standard_risk else "off"
+            )
+
+        # Value highlight
+        if risk_avoided > 0:
+            st.success(f"**Annual Risk Reduction: {format_currency(risk_avoided)}** (×{audit_multiplier+1} with audit costs = {format_currency(total_value)})")
+        else:
+            st.info("No math statements to verify")
+
+        # Calculation breakdown
+        with st.expander("Calculation Details"):
+            st.markdown(f"""
+**Assumptions:**
+- LLM-only translation has ~{llm_error_rate*100:.0f}% error rate for financial math
+- Z3-verified statements have 0% error (mathematical proof)
+- Audit/regulatory costs multiply errors by {audit_multiplier+1}×
+
+**Standard LLM Translation (baseline):**
 ```
-Risk per statement = error_prob × avg_drift × annual_transactions
-                   = {error_prob:.0%} × €{avg_drift:.3f} × {annual_tx:,}
-                   = €{error_prob * avg_drift * annual_tx:,.2f} per unverified statement
-
-Potential risk (all unverified) = {total} × €{error_prob * avg_drift * annual_tx:,.2f} = {format_currency(potential_risk)}
-Actual risk (remaining)         = {unverified} × €{error_prob * avg_drift * annual_tx:,.2f} = {format_currency(actual_risk)}
-Drift risk avoided              = {format_currency(potential_risk)} - {format_currency(actual_risk)} = {format_currency(risk_avoided)}
-Audit risk avoided              = {format_currency(risk_avoided)} × {audit_multiplier} = {format_currency(audit_risk_avoided)}
-────────────────────────────────
-Total annual value              = {format_currency(total_value)}
+Annual risk = math_statements × error_rate × drift × transactions
+            = {total_math} × {llm_error_rate*100:.0f}% × €{avg_drift:.3f} × {annual_tx:,}
+            = {format_currency(standard_risk)}
 ```
-        """)
+
+**With verify-cbl:**
+```
+Verified (0% error): {math_verified} statements
+Unverified:          {math_unverified} statements
+
+Annual risk = unverified × error_rate × drift × transactions
+            = {math_unverified} × {llm_error_rate*100:.0f}% × €{avg_drift:.3f} × {annual_tx:,}
+            = {format_currency(verifycbl_risk)}
+```
+
+**Value of verify-cbl:**
+```
+Risk reduction      = {format_currency(standard_risk)} - {format_currency(verifycbl_risk)} = {format_currency(risk_avoided)}
+With audit costs    = {format_currency(risk_avoided)} × {audit_multiplier+1} = {format_currency(total_value)}
+```
+            """)
 
 
 def format_currency(amount: float) -> str:

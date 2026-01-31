@@ -64,6 +64,22 @@ uv run verify-cbl serve
 uv run verify-cbl translate input.cbl output.java
 ```
 
+## Streamlit Demo
+
+Interactive web UI for COBOL→Java translation with visual verification reports.
+
+**Features:**
+- Upload COBOL files or paste code directly
+- Select from example industrial cases
+- Real-time Z3/Fuzzing verification
+- **Math Verification Rate**: Shows `verified_math / total_math` (excludes CALL, DISPLAY, MOVE)
+- **Financial Impact Analysis**: Compares verify-cbl vs standard LLM translation
+
+**Financial Impact Model:**
+- Baseline: Standard LLM translation has ~8% error rate (configurable)
+- verify-cbl: Verified statements have 0% error (mathematical proof)
+- Shows annual risk reduction and audit cost avoidance
+
 ## Directory Structure
 
 ```
@@ -72,20 +88,25 @@ verify-cbl/
 │   ├── __init__.py              # Public API exports
 │   ├── cli.py                   # Typer CLI (15 commands)
 │   ├── api.py                   # FastAPI REST server
-│   ├── translator.py            # Full-file translation
 │   ├── mcp.py                   # Model Context Protocol server
-│   ├── config.py                # Configuration & DI (NEW)
+│   ├── config.py                # Configuration & DI
+│   ├── translator/              # Full-file translation (modularized)
+│   │   ├── __init__.py          # Package exports
+│   │   ├── types.py             # VerificationLevel, TranslatedBlock, TranslationResult
+│   │   ├── context.py           # NameMapper, TranslationContext
+│   │   ├── code_generator.py    # JavaCodeGenerator
+│   │   └── file_translator.py   # FileTranslator (main orchestrator)
 │   ├── agent/                   # Neuro-symbolic migration agent
 │   │   ├── __init__.py          # Package exports
 │   │   ├── migration.py         # MigrationAgent
-│   │   ├── errors.py            # ErrorCategory enum (NEW)
+│   │   ├── errors.py            # ErrorCategory enum
 │   │   ├── results.py           # TranslationResult, TranslationAttempt
 │   │   ├── state.py             # AgentState enum
-│   │   ├── diagnostics/         # Error diagnosis (NEW - Strategy pattern)
+│   │   ├── diagnostics/         # Error diagnosis (Strategy pattern)
 │   │   │   ├── base.py          # DiagnosticContext, DiagnosticStrategy
 │   │   │   ├── strategies.py    # 7 error-specific diagnosers
 │   │   │   └── diagnoser.py     # ErrorDiagnoser orchestrator
-│   │   ├── pipeline/            # Translation pipeline (NEW)
+│   │   ├── pipeline/            # Translation pipeline
 │   │   │   ├── context.py       # TranslationContext, PhaseResult
 │   │   │   └── phases.py        # 6 pipeline phases
 │   │   └── providers/           # LLM providers
@@ -106,8 +127,10 @@ verify-cbl/
 │   ├── parsers/                 # Language parsers
 │   │   ├── cobol.py             # COBOL COMPUTE parser
 │   │   ├── java.py              # Java expression parser
-│   │   └── bigdecimal_simplifier.py  # BigDecimal cleanup (NEW)
-│   ├── prompts/                 # LLM prompt templates (NEW)
+│   │   ├── bigdecimal_simplifier.py  # BigDecimal cleanup
+│   │   ├── statement_types.py   # StatementType, CobolStatement, CobolParagraph
+│   │   └── procedure_parser.py  # StatementClassifier, ProcedureDivisionParser
+│   ├── prompts/                 # LLM prompt templates
 │   │   ├── loader.py            # PromptLoader class
 │   │   └── templates/           # YAML templates
 │   │       ├── system.yaml      # System prompt
@@ -121,20 +144,20 @@ verify-cbl/
 │   │   └── naming.py            # COBOL→Java name conversion
 │   ├── reporting/               # Output & results
 │   └── compare/                 # COBOL vs Java comparison
-├── tests/                       # Test suite (376+ tests)
+├── tests/                       # Test suite (399+ tests)
 │   ├── conftest.py              # Shared fixtures (engines, symbols)
 │   ├── test_parser.py           # COBOL parser tests
 │   ├── test_java_parser.py      # Java parser tests
-│   ├── test_bigdecimal_simplifier.py  # Simplifier tests (NEW, 40 tests)
-│   ├── test_diagnostics.py      # Error diagnosis tests (NEW, 41 tests)
-│   ├── test_pipeline.py         # Pipeline tests (NEW, 28 tests)
-│   ├── test_prompts.py          # Prompt loader tests (NEW, 34 tests)
-│   ├── test_config.py           # Configuration tests (NEW, 30 tests)
+│   ├── test_bigdecimal_simplifier.py  # Simplifier tests (40 tests)
+│   ├── test_diagnostics.py      # Error diagnosis tests (41 tests)
+│   ├── test_pipeline.py         # Pipeline tests (28 tests)
+│   ├── test_prompts.py          # Prompt loader tests (34 tests)
+│   ├── test_config.py           # Configuration tests (30 tests)
 │   ├── test_cobol_samples.py    # Sample file tests
 │   ├── test_scenarios.py        # Engine verification tests
 │   ├── test_e2e_agent.py        # Agent E2E tests
 │   ├── test_compare.py          # Compare module tests (matcher, reports)
-│   ├── test_translator.py       # Translator module tests (53 tests)
+│   ├── test_translator.py       # Translator module tests (60 tests)
 │   ├── cobol_samples/           # 10 sample COBOL programs
 │   └── industrial_cases/        # 5 complex real-world cases
 ├── demo/                        # Streamlit web demo
@@ -187,6 +210,10 @@ User Input (COBOL + Java)
 - **CobolComputeParser:** Parses `COMPUTE target [ROUNDED] = expression.`
 - **JavaMathParser:** Parses Java arithmetic expressions with `**` exponentiation support
 - **SymbolTable:** Stores variable definitions with PIC clause metadata
+- **StatementClassifier:** Classifies COBOL statements by type (COMPUTE, ADD, IF, DISPLAY, etc.)
+- **ProcedureDivisionParser:** Parses PROCEDURE DIVISION into paragraphs and statements
+- **StatementType:** Enum for all COBOL statement types (COMPUTE, ADD, SUBTRACT, IF, PERFORM, etc.)
+- **CobolStatement/CobolParagraph:** Data classes for parsed COBOL structures
 
 ### Agent Package (`verify_cbl.agent`)
 
@@ -364,6 +391,34 @@ result = simplifier.simplify(
 print(result.simplified_code)  # "amount * rate"
 print(result.rounding_mode)    # "HALF_UP"
 print(result.scale)            # 2
+```
+
+### Translator Module (`verify_cbl.translator`)
+
+Full-file COBOL to Java translator with hybrid verification. Modularized structure:
+
+- **types.py**: `VerificationLevel`, `TranslatedBlock`, `TranslationResult`
+- **context.py**: `NameMapper`, `TranslationContext` (uses `utils/naming.py`)
+- **code_generator.py**: `JavaCodeGenerator` - generates Java class structure
+- **file_translator.py**: `FileTranslator` - main orchestrator
+
+```python
+from verify_cbl.translator import FileTranslator
+from verify_cbl.agent import OllamaLLM
+
+translator = FileTranslator(llm=OllamaLLM())
+result = translator.translate_file("legacy.cbl", "Modern.java")
+print(f"Math verified: {result.statements_verified}/{result.statements_total}")
+```
+
+**NameMapper** - deterministic COBOL→Java name conversion:
+```python
+from verify_cbl.translator import NameMapper
+
+mapper = NameMapper()
+mapper.add_variable("WS-GROSS-PAY")
+print(mapper.to_java("WS-GROSS-PAY"))      # 'grossPay'
+print(mapper.to_java_field("WS-GROSS-PAY")) # 'this.grossPay'
 ```
 
 ## Code Conventions

@@ -14,6 +14,7 @@ Key Pattern: Context Injection
 - Class skeleton is generated first, LLM fills in logic only
 
 Usage:
+    >>> from verify_cbl.agent import OllamaLLM
     >>> translator = FileTranslator(llm=OllamaLLM())
     >>> result = translator.translate_file("legacy.cbl", "Modern.java")
     >>> print(f"Translated {result.statements_total} statements")
@@ -22,821 +23,36 @@ Usage:
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
-from enum import Enum, auto
 from pathlib import Path
-from typing import Protocol
 
 from verify_cbl.agent import MigrationAgent, MockLLM
 from verify_cbl.engine import FuzzingEngine
-from verify_cbl.parsers import CobolComputeParser, JavaMathParser, JavaSymbolTable, SymbolTable
+from verify_cbl.parsers import (
+    CobolComputeParser,
+    JavaMathParser,
+    JavaSymbolTable,
+    SymbolTable,
+    StatementType,
+    CobolStatement,
+    CobolParagraph,
+    StatementClassifier,
+    ProcedureDivisionParser,
+)
 from verify_cbl.reporting import AuditRecord, StatementAudit
-from verify_cbl.scanners import DataDivisionScanner, ScanResult, CobolVariable
+from verify_cbl.scanners import DataDivisionScanner
+
+from verify_cbl.translator.types import (
+    VerificationLevel,
+    TranslatedBlock,
+    TranslationResult,
+    LLMProvider,
+)
+from verify_cbl.translator.context import (
+    NameMapper,
+    TranslationContext,
+)
+from verify_cbl.translator.code_generator import JavaCodeGenerator
 
-
-class StatementType(Enum):
-    """Classification of COBOL statement types."""
-
-    # Mathematical - requires Z3 verification
-    COMPUTE = auto()
-    ADD = auto()
-    SUBTRACT = auto()
-    MULTIPLY = auto()
-    DIVIDE = auto()
-
-    # Control flow - LLM translation
-    IF = auto()
-    ELSE = auto()
-    END_IF = auto()
-    EVALUATE = auto()
-    WHEN = auto()
-    END_EVALUATE = auto()
-    PERFORM = auto()
-    GO_TO = auto()
-
-    # I/O operations - LLM translation
-    READ = auto()
-    WRITE = auto()
-    DISPLAY = auto()
-    ACCEPT = auto()
-    OPEN = auto()
-    CLOSE = auto()
-
-    # Data manipulation - LLM translation
-    MOVE = auto()
-    INITIALIZE = auto()
-    STRING = auto()
-    UNSTRING = auto()
-    INSPECT = auto()
-
-    # Procedure markers
-    SECTION = auto()
-    PARAGRAPH = auto()
-    STOP_RUN = auto()
-
-    # Unknown/other
-    UNKNOWN = auto()
-
-
-@dataclass
-class CobolStatement:
-    """A parsed COBOL statement with classification."""
-
-    type: StatementType
-    text: str
-    line_number: int
-    variables_used: list[str] = field(default_factory=list)
-    target_variable: str | None = None
-    is_mathematical: bool = False
-
-    @property
-    def is_verified_math(self) -> bool:
-        """Returns True if this statement needs Z3 verification."""
-        return self.type in (
-            StatementType.COMPUTE,
-            StatementType.ADD,
-            StatementType.SUBTRACT,
-            StatementType.MULTIPLY,
-            StatementType.DIVIDE,
-        )
-
-
-@dataclass
-class CobolParagraph:
-    """A logical paragraph/section of COBOL code."""
-
-    name: str
-    statements: list[CobolStatement] = field(default_factory=list)
-    line_start: int = 0
-    line_end: int = 0
-
-    @property
-    def has_math(self) -> bool:
-        """Returns True if this paragraph contains mathematical statements."""
-        return any(s.is_verified_math for s in self.statements)
-
-
-class VerificationLevel(str, Enum):
-    """Verification confidence level for translated statements.
-
-    Provides clear indication of how much trust to place in each statement.
-    """
-
-    # Highest confidence - Z3 mathematical proof
-    PROVEN = "proven"
-
-    # High confidence - Z3 proof with hybrid fallback
-    PROVEN_HYBRID = "proven_hybrid"
-
-    # Medium confidence - Passed fuzzing (10k+ iterations)
-    STATISTICAL = "statistical"
-
-    # Low confidence - LLM translation, not verified
-    LLM_UNVERIFIED = "llm_unverified"
-
-    # No verification possible - continue with warning
-    UNVERIFIED = "unverified"
-
-    # Verification attempted but failed - requires manual review
-    FAILED = "failed"
-
-    @property
-    def emoji(self) -> str:
-        """Get emoji indicator for this level."""
-        return {
-            VerificationLevel.PROVEN: "✅",
-            VerificationLevel.PROVEN_HYBRID: "✅",
-            VerificationLevel.STATISTICAL: "📊",
-            VerificationLevel.LLM_UNVERIFIED: "🤖",
-            VerificationLevel.UNVERIFIED: "⚠️",
-            VerificationLevel.FAILED: "❌",
-        }.get(self, "❓")
-
-    @property
-    def description(self) -> str:
-        """Human-readable description of this level."""
-        return {
-            VerificationLevel.PROVEN: "Z3 formal proof - mathematical certainty",
-            VerificationLevel.PROVEN_HYBRID: "Z3 proof with hybrid verification",
-            VerificationLevel.STATISTICAL: "Fuzzing (10k+ tests) - statistical confidence",
-            VerificationLevel.LLM_UNVERIFIED: "LLM translation - not formally verified",
-            VerificationLevel.UNVERIFIED: "Could not verify - proceed with caution",
-            VerificationLevel.FAILED: "Verification failed - manual review required",
-        }.get(self, "Unknown verification status")
-
-
-@dataclass
-class TranslatedBlock:
-    """A translated Java code block with verification status."""
-
-    java_code: str
-    original_cobol: str
-    verification_method: str  # "formal", "llm", "hybrid", etc.
-    verification_level: VerificationLevel = VerificationLevel.UNVERIFIED
-    was_verified: bool = False
-    verification_passed: bool = False
-    line_number: int = 0
-    overflow_risk: bool = False
-    error_message: str = ""  # Explanation of why verification failed
-
-    @property
-    def is_trusted(self) -> bool:
-        """Returns True if this block has sufficient verification."""
-        return self.verification_level in (
-            VerificationLevel.PROVEN,
-            VerificationLevel.PROVEN_HYBRID,
-            VerificationLevel.STATISTICAL,
-        )
-
-
-@dataclass
-class TranslationResult:
-    """Result of translating a COBOL file."""
-
-    success: bool
-    java_code: str
-    class_name: str
-    source_file: str
-    output_file: str
-    blocks: list[TranslatedBlock] = field(default_factory=list)
-    statements_total: int = 0
-    statements_verified: int = 0
-    statements_llm: int = 0
-    verification_failures: list[str] = field(default_factory=list)
-    errors: list[str] = field(default_factory=list)
-    audit_record: AuditRecord | None = None
-
-
-class LLMProvider(Protocol):
-    """Protocol for LLM providers."""
-
-    def generate(self, prompt: str, context: dict | None = None) -> str: ...
-    def reset(self) -> None: ...
-
-
-# =============================================================================
-# NAME MAPPER - Deterministic COBOL to Java name mapping
-# =============================================================================
-
-class NameMapper:
-    """Deterministic COBOL to Java name mapping.
-
-    Creates a fixed mapping from COBOL variable names to Java field names.
-    This ensures consistent naming across all LLM calls.
-
-    Example:
-        >>> mapper = NameMapper()
-        >>> mapper.add_variable("WS-GROSS-PAY")
-        >>> print(mapper.to_java("WS-GROSS-PAY"))
-        'grossPay'
-        >>> print(mapper.to_java_field("WS-GROSS-PAY"))
-        'this.grossPay'
-    """
-
-    def __init__(self) -> None:
-        self._cobol_to_java: dict[str, str] = {}
-        self._java_to_cobol: dict[str, str] = {}
-
-    def add_variable(self, cobol_name: str) -> str:
-        """Add a COBOL variable and return its Java name."""
-        cobol_upper = cobol_name.upper()
-        if cobol_upper in self._cobol_to_java:
-            return self._cobol_to_java[cobol_upper]
-
-        java_name = self._convert_to_java_name(cobol_upper)
-        self._cobol_to_java[cobol_upper] = java_name
-        self._java_to_cobol[java_name] = cobol_upper
-        return java_name
-
-    def add_variables(self, variables: list[CobolVariable]) -> None:
-        """Add multiple COBOL variables."""
-        for var in variables:
-            self.add_variable(var.name)
-
-    def to_java(self, cobol_name: str) -> str:
-        """Get Java variable name for a COBOL name."""
-        return self._cobol_to_java.get(cobol_name.upper(), self._convert_to_java_name(cobol_name))
-
-    def to_java_field(self, cobol_name: str) -> str:
-        """Get Java field reference (this.varName) for a COBOL name."""
-        return f"this.{self.to_java(cobol_name)}"
-
-    def to_cobol(self, java_name: str) -> str | None:
-        """Get COBOL variable name for a Java name."""
-        return self._java_to_cobol.get(java_name)
-
-    def get_mapping_context(self) -> str:
-        """Generate the variable mapping context for LLM prompts.
-
-        Returns a formatted string listing all COBOL->Java mappings.
-        """
-        if not self._cobol_to_java:
-            return "No variables defined."
-
-        lines = []
-        for cobol, java in sorted(self._cobol_to_java.items()):
-            lines.append(f"- {cobol} -> this.{java}")
-        return "\n".join(lines)
-
-    def get_all_java_names(self) -> list[str]:
-        """Get all Java variable names."""
-        return list(self._cobol_to_java.values())
-
-    def _convert_to_java_name(self, cobol_name: str) -> str:
-        """Convert COBOL name to Java camelCase.
-
-        Rules:
-        - Remove common prefixes (WS-, WK-, W-)
-        - Convert to camelCase
-        - Handle hyphens by capitalizing next letter
-
-        Examples:
-            WS-GROSS-PAY -> grossPay
-            WS-TAX-RATE -> taxRate
-            AMOUNT -> amount
-        """
-        name = cobol_name.upper()
-
-        # Remove common COBOL prefixes
-        for prefix in ["WS-", "WK-", "W-"]:
-            if name.startswith(prefix):
-                name = name[len(prefix):]
-                break
-
-        # Split on hyphens and convert to camelCase
-        parts = name.lower().split("-")
-        if not parts:
-            return cobol_name.lower()
-
-        # First part lowercase, rest title case
-        result = parts[0]
-        for part in parts[1:]:
-            result += part.title()
-
-        return result
-
-
-# =============================================================================
-# TRANSLATION CONTEXT - Holds all context for translation
-# =============================================================================
-
-@dataclass
-class TranslationContext:
-    """Context for translation, passed to all components.
-
-    This ensures consistent naming and structure across the entire translation.
-    """
-
-    class_name: str
-    source_file: str
-    name_mapper: NameMapper
-    scan_result: ScanResult
-    paragraphs: list[CobolParagraph] = field(default_factory=list)
-
-    @property
-    def variable_mapping_prompt(self) -> str:
-        """Generate the variable mapping context for LLM prompts."""
-        return f"""**VARIABLE MAPPING CONTEXT (MUST USE EXACTLY):**
-You MUST use these exact Java variable names. Do NOT declare local variables for these.
-Use the class fields directly with 'this.' prefix:
-
-{self.name_mapper.get_mapping_context()}
-
-IMPORTANT:
-- Do NOT use 'BigDecimal varName = ...' for these variables
-- Use 'this.varName = ...' for assignments
-- Use 'this.varName' when reading values"""
-
-    @property
-    def variable_list_str(self) -> str:
-        """Get comma-separated list of Java variable names."""
-        return ", ".join(f"this.{name}" for name in self.name_mapper.get_all_java_names())
-
-
-# =============================================================================
-# STATEMENT CLASSIFIER
-# =============================================================================
-
-class StatementClassifier:
-    """Classifies COBOL statements by type."""
-
-    # Keywords that identify mathematical statements
-    MATH_KEYWORDS = {
-        "COMPUTE": StatementType.COMPUTE,
-        "ADD": StatementType.ADD,
-        "SUBTRACT": StatementType.SUBTRACT,
-        "MULTIPLY": StatementType.MULTIPLY,
-        "DIVIDE": StatementType.DIVIDE,
-    }
-
-    # Keywords for control flow
-    CONTROL_KEYWORDS = {
-        "IF": StatementType.IF,
-        "ELSE": StatementType.ELSE,
-        "END-IF": StatementType.END_IF,
-        "EVALUATE": StatementType.EVALUATE,
-        "WHEN": StatementType.WHEN,
-        "END-EVALUATE": StatementType.END_EVALUATE,
-        "PERFORM": StatementType.PERFORM,
-        "GO": StatementType.GO_TO,
-    }
-
-    # Keywords for I/O
-    IO_KEYWORDS = {
-        "READ": StatementType.READ,
-        "WRITE": StatementType.WRITE,
-        "DISPLAY": StatementType.DISPLAY,
-        "ACCEPT": StatementType.ACCEPT,
-        "OPEN": StatementType.OPEN,
-        "CLOSE": StatementType.CLOSE,
-    }
-
-    # Keywords for data manipulation
-    DATA_KEYWORDS = {
-        "MOVE": StatementType.MOVE,
-        "INITIALIZE": StatementType.INITIALIZE,
-        "STRING": StatementType.STRING,
-        "UNSTRING": StatementType.UNSTRING,
-        "INSPECT": StatementType.INSPECT,
-    }
-
-    # Patterns for extracting variables
-    VARIABLE_PATTERN = re.compile(r"\b([A-Z][A-Z0-9\-]*)\b", re.IGNORECASE)
-    TARGET_PATTERN = re.compile(
-        r"(?:COMPUTE|ADD|SUBTRACT|MULTIPLY|DIVIDE)\s+([A-Z][A-Z0-9\-]*)",
-        re.IGNORECASE,
-    )
-
-    def classify(self, statement: str, line_number: int = 0) -> CobolStatement:
-        """Classify a COBOL statement and extract metadata."""
-        statement_upper = statement.upper().strip()
-
-        # Remove leading/trailing periods
-        if statement_upper.endswith("."):
-            statement_upper = statement_upper[:-1].strip()
-
-        # Get first word
-        words = statement_upper.split()
-        if not words:
-            return CobolStatement(
-                type=StatementType.UNKNOWN,
-                text=statement,
-                line_number=line_number,
-            )
-
-        first_word = words[0]
-
-        # Check for section/paragraph markers
-        if statement_upper.endswith("SECTION"):
-            return CobolStatement(
-                type=StatementType.SECTION,
-                text=statement,
-                line_number=line_number,
-            )
-
-        if "STOP RUN" in statement_upper:
-            return CobolStatement(
-                type=StatementType.STOP_RUN,
-                text=statement,
-                line_number=line_number,
-            )
-
-        # Check math keywords
-        if first_word in self.MATH_KEYWORDS:
-            stmt = CobolStatement(
-                type=self.MATH_KEYWORDS[first_word],
-                text=statement,
-                line_number=line_number,
-                is_mathematical=True,
-            )
-            stmt.variables_used = self._extract_variables(statement)
-            stmt.target_variable = self._extract_target(statement)
-            return stmt
-
-        # Check control keywords
-        if first_word in self.CONTROL_KEYWORDS:
-            return CobolStatement(
-                type=self.CONTROL_KEYWORDS[first_word],
-                text=statement,
-                line_number=line_number,
-                variables_used=self._extract_variables(statement),
-            )
-
-        # Check I/O keywords
-        if first_word in self.IO_KEYWORDS:
-            return CobolStatement(
-                type=self.IO_KEYWORDS[first_word],
-                text=statement,
-                line_number=line_number,
-                variables_used=self._extract_variables(statement),
-            )
-
-        # Check data keywords
-        if first_word in self.DATA_KEYWORDS:
-            return CobolStatement(
-                type=self.DATA_KEYWORDS[first_word],
-                text=statement,
-                line_number=line_number,
-                variables_used=self._extract_variables(statement),
-            )
-
-        # Check if it looks like a paragraph name (word followed by period or nothing)
-        if len(words) == 1 or (len(words) == 2 and words[1] == "."):
-            return CobolStatement(
-                type=StatementType.PARAGRAPH,
-                text=statement,
-                line_number=line_number,
-            )
-
-        return CobolStatement(
-            type=StatementType.UNKNOWN,
-            text=statement,
-            line_number=line_number,
-            variables_used=self._extract_variables(statement),
-        )
-
-    def _extract_variables(self, statement: str) -> list[str]:
-        """Extract variable names from a statement."""
-        # Exclude COBOL keywords
-        keywords = {
-            "COMPUTE", "ADD", "SUBTRACT", "MULTIPLY", "DIVIDE",
-            "TO", "FROM", "BY", "GIVING", "ROUNDED",
-            "IF", "ELSE", "END-IF", "THEN",
-            "PERFORM", "UNTIL", "VARYING", "TIMES",
-            "MOVE", "DISPLAY", "ACCEPT", "READ", "WRITE", "INTO",
-            "EVALUATE", "WHEN", "OTHER", "END-EVALUATE",
-            "TRUE", "FALSE", "NOT", "AND", "OR", "SECTION",
-        }
-
-        matches = self.VARIABLE_PATTERN.findall(statement)
-        return [m.upper() for m in matches if m.upper() not in keywords]
-
-    def _extract_target(self, statement: str) -> str | None:
-        """Extract target variable from a math statement."""
-        match = self.TARGET_PATTERN.search(statement)
-        return match.group(1).upper() if match else None
-
-
-# =============================================================================
-# PROCEDURE DIVISION PARSER
-# =============================================================================
-
-class ProcedureDivisionParser:
-    """Parses the PROCEDURE DIVISION into paragraphs and statements."""
-
-    PROCEDURE_DIV_PATTERN = re.compile(
-        r"PROCEDURE\s+DIVISION", re.IGNORECASE
-    )
-
-    PARAGRAPH_PATTERN = re.compile(
-        r"^\s*([A-Z][A-Z0-9\-]*)\s*(?:SECTION)?\.?\s*$", re.IGNORECASE
-    )
-
-    def __init__(self) -> None:
-        self.classifier = StatementClassifier()
-
-    def parse_file(self, content: str) -> list[CobolParagraph]:
-        """Parse PROCEDURE DIVISION into paragraphs."""
-        # Find PROCEDURE DIVISION
-        match = self.PROCEDURE_DIV_PATTERN.search(content)
-        if not match:
-            return []
-
-        proc_content = content[match.end():]
-        return self._parse_paragraphs(proc_content)
-
-    def _parse_paragraphs(self, content: str) -> list[CobolParagraph]:
-        """Parse content into paragraphs."""
-        paragraphs: list[CobolParagraph] = []
-        lines = content.split("\n")
-
-        current_paragraph: CobolParagraph | None = None
-        current_statement_lines: list[str] = []
-        statement_start_line = 0
-
-        for i, line in enumerate(lines):
-            line_number = i + 1
-
-            # Handle COBOL fixed format
-            if len(line) > 6:
-                # Skip comment lines (column 7 is *)
-                if line[6] == "*":
-                    continue
-                # Extract code area (columns 7-80 in COBOL terms, indices 6-79)
-                # Note: Don't truncate at column 72 - many files have statement
-                # terminators (periods) at column 73. The identification area
-                # (columns 73-80) typically contains only sequence numbers which
-                # will be stripped anyway.
-                code_part = line[6:80] if len(line) > 80 else line[6:]
-            else:
-                code_part = line
-
-            stripped = code_part.strip()
-            if not stripped:
-                continue
-
-            # Check for paragraph/section header
-            para_match = self.PARAGRAPH_PATTERN.match(stripped)
-            # Exclude COBOL keywords that might look like paragraph names
-            # Check for keyword followed by space (not just prefix, to allow DISPLAY-RESULTS, etc.)
-            # Also check for standalone keywords like ELSE and END-IF that end with period
-            statement_keywords = [
-                "IF ", "PERFORM ", "MOVE ", "COMPUTE ",
-                "ADD ", "SUBTRACT ", "MULTIPLY ", "DIVIDE ", "DISPLAY ",
-                "ACCEPT ", "READ ", "WRITE ", "EVALUATE ", "WHEN ", "GO ", "STOP "
-            ]
-            # Keywords that can appear alone (with just a period)
-            standalone_keywords = ["ELSE", "END-IF", "END-EVALUATE", "END-PERFORM"]
-            stripped_upper = stripped.upper().rstrip(".")
-            is_keyword_statement = (
-                any(stripped.upper().startswith(kw) for kw in statement_keywords) or
-                any(stripped.upper().startswith("END-") for _ in [1]) or  # All END-* are control flow
-                stripped_upper in standalone_keywords
-            )
-            if para_match and not is_keyword_statement:
-                # Save any pending statement
-                if current_statement_lines and current_paragraph:
-                    stmt_text = " ".join(current_statement_lines)
-                    stmt = self.classifier.classify(stmt_text, statement_start_line)
-                    current_paragraph.statements.append(stmt)
-                    current_statement_lines = []
-
-                # Start new paragraph
-                if current_paragraph:
-                    current_paragraph.line_end = line_number - 1
-                    paragraphs.append(current_paragraph)
-
-                current_paragraph = CobolParagraph(
-                    name=para_match.group(1).upper(),
-                    line_start=line_number,
-                )
-                continue
-
-            # Initialize default paragraph if none exists
-            if current_paragraph is None:
-                current_paragraph = CobolParagraph(
-                    name="MAIN",
-                    line_start=line_number,
-                )
-
-            # Accumulate statement lines
-            if not current_statement_lines:
-                statement_start_line = line_number
-
-            current_statement_lines.append(stripped)
-
-            # Check if statement is complete (ends with period)
-            if stripped.endswith("."):
-                stmt_text = " ".join(current_statement_lines)
-                # Skip trivial statements (just "." or empty)
-                if stmt_text.strip() not in (".", ""):
-                    stmt = self.classifier.classify(stmt_text, statement_start_line)
-                    current_paragraph.statements.append(stmt)
-                current_statement_lines = []
-
-        # Handle last paragraph
-        if current_statement_lines and current_paragraph:
-            stmt_text = " ".join(current_statement_lines)
-            stmt = self.classifier.classify(stmt_text, statement_start_line)
-            current_paragraph.statements.append(stmt)
-
-        if current_paragraph:
-            current_paragraph.line_end = len(lines)
-            paragraphs.append(current_paragraph)
-
-        return paragraphs
-
-
-# =============================================================================
-# JAVA CODE GENERATOR (with Context Injection)
-# =============================================================================
-
-class JavaCodeGenerator:
-    """Generates Java class structure from translated blocks.
-
-    Uses TranslationContext for consistent naming.
-    """
-
-    JAVA_CLASS_TEMPLATE = '''import java.math.BigDecimal;
-import java.math.RoundingMode;
-
-/**
- * Auto-generated from COBOL source: {source_file}
- * Generated by verify-cbl with formal verification.
- *
- * Mathematical calculations are formally verified using Z3 SMT solver.
- * Verified: {verified_count} statements
- * LLM-translated: {llm_count} statements
- */
-public class {class_name} {{
-
-    // =========================================================================
-    // WORKING STORAGE - All variables from COBOL DATA DIVISION
-    // =========================================================================
-{variables}
-
-    // =========================================================================
-    // MAIN ENTRY POINT
-    // =========================================================================
-    public static void main(String[] args) {{
-        {class_name} program = new {class_name}();
-        program.run();
-    }}
-
-    /**
-     * Main execution method - calls paragraph methods in order.
-     */
-    public void run() {{
-{run_body}
-    }}
-
-{paragraph_methods}
-}}
-'''
-
-    VARIABLE_TEMPLATE = "    private BigDecimal {name} = BigDecimal.ZERO;"
-    VARIABLE_WITH_VALUE_TEMPLATE = "    private BigDecimal {name} = new BigDecimal(\"{value}\");"
-
-    def __init__(self) -> None:
-        pass
-
-    # Main paragraph names that get inlined in run() - don't generate separate methods
-    MAIN_PARAGRAPH_NAMES = {"MAIN", "MAIN-PARA", "MAIN-PARAGRAPH"}
-
-    def generate(
-        self,
-        ctx: TranslationContext,
-        paragraphs: list[tuple[str, str]],  # (name, java_code)
-        verified_count: int,
-        llm_count: int,
-    ) -> str:
-        """Generate complete Java class using context."""
-        # Generate variable declarations
-        var_decls = self._generate_variable_declarations(ctx)
-
-        # Generate run() body - call paragraph methods
-        run_body = self._generate_run_body(ctx, paragraphs)
-
-        # Generate paragraph methods (excluding main paragraphs and deduplicating)
-        seen_method_names: set[str] = set()
-        para_methods_list = []
-        for name, code in paragraphs:
-            # Skip main paragraphs - their code is inlined in run()
-            if name in self.MAIN_PARAGRAPH_NAMES:
-                continue
-            # Skip duplicates (same method name)
-            method_name = self._to_method_name(name)
-            if method_name in seen_method_names:
-                continue
-            seen_method_names.add(method_name)
-            para_methods_list.append(self._generate_method(name, code))
-
-        para_methods = "\n\n".join(para_methods_list)
-
-        return self.JAVA_CLASS_TEMPLATE.format(
-            source_file=ctx.source_file,
-            class_name=ctx.class_name,
-            variables=var_decls,
-            run_body=run_body,
-            paragraph_methods=para_methods,
-            verified_count=verified_count,
-            llm_count=llm_count,
-        )
-
-    def _generate_variable_declarations(self, ctx: TranslationContext) -> str:
-        """Generate variable declarations from context."""
-        lines = []
-        for var in ctx.scan_result.variables:
-            java_name = ctx.name_mapper.to_java(var.name)
-            if var.value and var.value not in ("0", "ZERO", "ZEROS", "ZEROES"):
-                # Has initial value
-                lines.append(
-                    self.VARIABLE_WITH_VALUE_TEMPLATE.format(
-                        name=java_name,
-                        value=var.value
-                    )
-                )
-            else:
-                lines.append(self.VARIABLE_TEMPLATE.format(name=java_name))
-
-        return "\n".join(lines)
-
-    def _generate_run_body(
-        self,
-        ctx: TranslationContext,
-        paragraphs: list[tuple[str, str]]
-    ) -> str:
-        """Generate the run() method body."""
-        lines = []
-
-        # Find the main paragraph and inline its logic
-        # Skip paragraphs with trivial content (just comments/empty)
-        main_code = None
-        for name, code in paragraphs:
-            if name in self.MAIN_PARAGRAPH_NAMES:
-                # Check if this paragraph has substantial code (not just comments)
-                substantial_lines = [
-                    line for line in code.split("\n")
-                    if line.strip() and not line.strip().startswith("//")
-                ]
-                if substantial_lines:
-                    main_code = code
-                    break
-
-        if main_code:
-            # Indent and add main code
-            for line in main_code.split("\n"):
-                if line.strip():
-                    lines.append(f"        {line}")
-
-        # Add calls to other paragraphs (if not called via PERFORM)
-        # The main paragraph usually calls others via PERFORM
-        # So we don't auto-call them here
-
-        return "\n".join(lines) if lines else "        // No main logic"
-
-    def _generate_method(self, name: str, code: str) -> str:
-        """Generate a Java method from a paragraph."""
-        method_name = self._to_method_name(name)
-        # Indent code
-        indented_lines = []
-        for line in code.split("\n"):
-            if line.strip():
-                indented_lines.append(f"        {line}")
-        indented = "\n".join(indented_lines)
-
-        return f"""    // =========================================================================
-    // {name}
-    // =========================================================================
-    /**
-     * Translated from COBOL paragraph: {name}
-     */
-    private void {method_name}() {{
-{indented}
-    }}"""
-
-    def _to_method_name(self, para_name: str) -> str:
-        """Convert paragraph name to Java method name."""
-        name = para_name.upper()
-
-        # Remove common suffixes
-        for suffix in ["-SECTION", "-PARA", "-PARAGRAPH"]:
-            if name.endswith(suffix):
-                name = name[:-len(suffix)]
-                break
-
-        # Convert to camelCase
-        parts = name.lower().split("-")
-        result = parts[0]
-        for part in parts[1:]:
-            result += part.title()
-
-        return result
-
-
-# =============================================================================
-# FILE TRANSLATOR (Main Orchestrator)
-# =============================================================================
 
 class FileTranslator:
     """Full-file COBOL to Java translator with hybrid verification.
@@ -1429,8 +645,8 @@ Java statement:"""
             re.IGNORECASE | re.DOTALL
         )
         if not if_match:
-            # Can't parse, fall back to LLM
-            return self._translate_batch_llm([stmt], ctx, result)
+            # Can't parse, fall back to generic LLM (avoid recursion)
+            return self._translate_generic_llm([stmt], ctx, result)
 
         condition = if_match.group(1).strip()
 
@@ -1543,8 +759,8 @@ if ({java_condition}) {{
 }}"""
                 return java_code
 
-        # Fall back to LLM
-        return self._translate_batch_llm([stmt], ctx, result)
+        # Fall back to generic LLM (not _translate_batch_llm to avoid recursion)
+        return self._translate_generic_llm([stmt], ctx, result)
 
     def _translate_perform_varying(
         self,
@@ -1579,8 +795,8 @@ if ({java_condition}) {{
         )
 
         if not loop_match:
-            # Can't parse, fall back to LLM
-            return self._translate_batch_llm([stmt], ctx, result)
+            # Can't parse, fall back to generic LLM (avoid recursion)
+            return self._translate_generic_llm([stmt], ctx, result)
 
         counter_var = loop_match.group(1).strip()
         start_val = loop_match.group(2).strip()
@@ -1607,13 +823,13 @@ if ({java_condition}) {{
                 limit_java = self._translate_value(limit_var, ctx)
                 loop_condition = f"this.{counter_java}.compareTo({limit_java}) < 0"
             else:
-                # Can't parse condition, fall back to LLM
-                return self._translate_batch_llm([stmt], ctx, result)
+                # Can't parse condition, fall back to generic LLM (avoid recursion)
+                return self._translate_generic_llm([stmt], ctx, result)
 
         # Extract the loop body - everything between UNTIL condition and END-PERFORM
         end_perform_pos = text_upper.find("END-PERFORM")
         if end_perform_pos < 0:
-            return self._translate_batch_llm([stmt], ctx, result)
+            return self._translate_generic_llm([stmt], ctx, result)
 
         # Find where the loop body starts (after UNTIL condition)
         body_start = loop_match.end() - 7  # -7 for "COMPUTE" etc that was captured
@@ -1663,7 +879,6 @@ for (this.{counter_java} = {start_java}; {loop_condition}; this.{counter_java} =
             List of statement texts.
         """
         statements = []
-        current_stmt = []
 
         # Split by keywords that start new statements
         keywords = ["COMPUTE", "ADD", "SUBTRACT", "MULTIPLY", "DIVIDE", "MOVE"]
@@ -1866,6 +1081,8 @@ for (this.{counter_java} = {start_java}; {loop_condition}; this.{counter_java} =
         MOVE source TO target becomes: this.target = this.source;
         """
         text = stmt.text.strip().rstrip(".")
+        java_code = ""
+        passed = True
 
         # Parse MOVE pattern: MOVE source TO target
         match = re.match(r"MOVE\s+(\S+)\s+TO\s+(\S+)", text, re.IGNORECASE)
@@ -1877,11 +1094,25 @@ for (this.{counter_java} = {start_java}; {loop_condition}; this.{counter_java} =
             target_java = ctx.name_mapper.to_java(target)
 
             java_code = f"this.{target_java} = {source_java};"
-            return f"// {text}.\n{java_code}"
+        else:
+            # Fallback to comment
+            result.statements_llm += 1
+            java_code = "// TODO: Manual translation needed"
+            passed = False
 
-        # Fallback to comment
-        result.statements_llm += 1
-        return f"// {text}. // TODO: Manual translation needed"
+        # Track this statement
+        block = TranslatedBlock(
+            java_code=java_code,
+            original_cobol=stmt.text,
+            verification_method="llm_only",
+            verification_level=VerificationLevel.LLM_UNVERIFIED,
+            was_verified=False,
+            verification_passed=passed,
+            line_number=stmt.line_number,
+        )
+        result.blocks.append(block)
+
+        return f"// {text}.\n{java_code}"
 
     def _translate_generic_llm(
         self,
@@ -1925,7 +1156,22 @@ for (this.{counter_java} = {start_java}; {loop_condition}; this.{counter_java} =
 
         # Add comment showing original
         comment = "// " + cobol_code.replace("\n", "\n// ")
-        return f"{comment}\n{java_code}"
+        final_code = f"{comment}\n{java_code}"
+
+        # Add blocks for each statement (LLM_UNVERIFIED - no Z3 proof needed)
+        for stmt in statements:
+            block = TranslatedBlock(
+                java_code=java_code,
+                original_cobol=stmt.text,
+                verification_method="llm_only",
+                verification_level=VerificationLevel.LLM_UNVERIFIED,
+                was_verified=False,
+                verification_passed=True,  # LLM translation accepted
+                line_number=stmt.line_number,
+            )
+            result.blocks.append(block)
+
+        return final_code
 
     def _clean_llm_response(self, response: str) -> str:
         """Clean up LLM response, removing markdown etc."""
@@ -1971,8 +1217,32 @@ for (this.{counter_java} = {start_java}; {loop_condition}; this.{counter_java} =
         # Remove ROUNDED for easier parsing, add back later
         text_clean = re.sub(r"\s+ROUNDED\b", "", text, flags=re.IGNORECASE).strip()
 
-        # Parse ADD: ADD A TO B
+        # Parse ADD: ADD A TO B or ADD A B GIVING C
+        # IMPORTANT: Check GIVING patterns FIRST (more specific)
         if text_upper.startswith("ADD"):
+            # Pattern 1: ADD A TO B GIVING C (C = B + A) - most specific
+            match_to_giving = re.match(
+                r"ADD\s+(\S+)\s+TO\s+(\S+)\s+GIVING\s+(\S+)",
+                text_clean,
+                re.IGNORECASE
+            )
+            if match_to_giving:
+                a, b, target = match_to_giving.group(1), match_to_giving.group(2), match_to_giving.group(3)
+                rounded = " ROUNDED" if has_rounded else ""
+                return f"COMPUTE {target}{rounded} = {b} + {a}."
+
+            # Pattern 2: ADD A B GIVING C (C = A + B)
+            match_giving = re.match(
+                r"ADD\s+(\S+)\s+(\S+)\s+GIVING\s+(\S+)",
+                text_clean,
+                re.IGNORECASE
+            )
+            if match_giving:
+                a, b, target = match_giving.group(1), match_giving.group(2), match_giving.group(3)
+                rounded = " ROUNDED" if has_rounded else ""
+                return f"COMPUTE {target}{rounded} = {a} + {b}."
+
+            # Pattern 3: ADD A TO B (B = B + A) - simplest, last
             match = re.match(
                 r"ADD\s+(\S+)\s+TO\s+(\S+)",
                 text_clean,
@@ -1983,8 +1253,21 @@ for (this.{counter_java} = {start_java}; {loop_condition}; this.{counter_java} =
                 rounded = " ROUNDED" if has_rounded else ""
                 return f"COMPUTE {target}{rounded} = {target} + {source}."
 
-        # Parse SUBTRACT: SUBTRACT A FROM B
+        # Parse SUBTRACT: SUBTRACT A FROM B or SUBTRACT A FROM B GIVING C
+        # IMPORTANT: Check GIVING pattern FIRST (more specific)
         if text_upper.startswith("SUBTRACT"):
+            # Pattern 1: SUBTRACT A FROM B GIVING C (C = B - A) - more specific
+            match_giving = re.match(
+                r"SUBTRACT\s+(\S+)\s+FROM\s+(\S+)\s+GIVING\s+(\S+)",
+                text_clean,
+                re.IGNORECASE
+            )
+            if match_giving:
+                a, b, target = match_giving.group(1), match_giving.group(2), match_giving.group(3)
+                rounded = " ROUNDED" if has_rounded else ""
+                return f"COMPUTE {target}{rounded} = {b} - {a}."
+
+            # Pattern 2: SUBTRACT A FROM B (B = B - A) - simpler, last
             match = re.match(
                 r"SUBTRACT\s+(\S+)\s+FROM\s+(\S+)",
                 text_clean,
@@ -2032,5 +1315,64 @@ for (this.{counter_java} = {start_java}; {loop_condition}; this.{counter_java} =
                 rounded = " ROUNDED" if has_rounded else ""
                 return f"COMPUTE {target}{rounded} = {dividend} / {divisor}."
 
-        # Fallback: return original
-        return stmt.text
+        # Generic fallback: try to extract operands and build a COMPUTE
+        # This handles patterns like ADD A B C GIVING D, ADD A B C TO D, etc.
+        return self._generic_math_to_compute(stmt, has_rounded)
+
+    def _generic_math_to_compute(self, stmt: CobolStatement, has_rounded: bool) -> str:
+        """Generic fallback to convert any math statement to COMPUTE format.
+
+        Extracts operands and tries to build a sensible COMPUTE statement.
+        This handles patterns not covered by specific regex patterns.
+        """
+        text = stmt.text.strip().rstrip(".")
+        text_upper = text.upper()
+        rounded = " ROUNDED" if has_rounded else ""
+
+        # Remove ROUNDED for parsing
+        text_clean = re.sub(r"\s+ROUNDED\b", "", text, flags=re.IGNORECASE).strip()
+
+        # Extract all potential operands (words that look like variables or numbers)
+        operands = re.findall(r"\b([A-Z][A-Z0-9\-]*|\d+(?:\.\d+)?)\b", text_clean, re.IGNORECASE)
+
+        # Filter out keywords
+        keywords = {
+            "ADD", "SUBTRACT", "MULTIPLY", "DIVIDE",
+            "TO", "FROM", "BY", "INTO", "GIVING", "ROUNDED",
+        }
+        operands = [op for op in operands if op.upper() not in keywords]
+
+        if not operands:
+            return stmt.text  # Can't parse, return original
+
+        # Determine operation
+        if text_upper.startswith("ADD"):
+            op = "+"
+        elif text_upper.startswith("SUBTRACT"):
+            op = "-"
+        elif text_upper.startswith("MULTIPLY"):
+            op = "*"
+        elif text_upper.startswith("DIVIDE"):
+            op = "/"
+        else:
+            return stmt.text  # Unknown operation
+
+        # Check for GIVING - target is after GIVING
+        giving_match = re.search(r"\bGIVING\s+(\S+)", text_clean, re.IGNORECASE)
+        if giving_match:
+            target = giving_match.group(1)
+            # Remove target from operands
+            operands = [op for op in operands if op.upper() != target.upper()]
+        else:
+            # Target is usually the last operand for ADD...TO, SUBTRACT...FROM
+            target = operands[-1] if operands else None
+            if target and len(operands) > 1:
+                operands = operands[:-1]
+
+        if not target or not operands:
+            return stmt.text  # Can't determine target or operands
+
+        # Build expression
+        expr = f" {op} ".join(operands)
+
+        return f"COMPUTE {target}{rounded} = {expr}."
