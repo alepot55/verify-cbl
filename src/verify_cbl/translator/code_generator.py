@@ -16,8 +16,10 @@ class JavaCodeGenerator:
     """Generates Java class structure from translated blocks.
 
     Uses TranslationContext for consistent naming.
+    Helper functions are only included if actually used in the generated code.
     """
 
+    # Base template without helper functions - they are added conditionally
     JAVA_CLASS_TEMPLATE = '''import java.math.BigDecimal;
 import java.math.RoundingMode;
 
@@ -52,18 +54,26 @@ public class {class_name} {{
     }}
 
 {paragraph_methods}
+{helper_functions}}}
+'''
 
+    # Individual helper function templates - only included if used
+    NUMVAL_HELPER = '''
     // =========================================================================
-    // COBOL INTRINSIC FUNCTION HELPERS
+    // COBOL INTRINSIC FUNCTION: NUMVAL
     // =========================================================================
-
     /**
      * FUNCTION NUMVAL - Convert string to BigDecimal (pass-through for already numeric values).
      */
     private BigDecimal functionNumval(BigDecimal value) {{
         return value;
     }}
+'''
 
+    ANNUITY_HELPER = '''
+    // =========================================================================
+    // COBOL INTRINSIC FUNCTION: ANNUITY
+    // =========================================================================
     /**
      * FUNCTION ANNUITY - Annuity factor for loan calculations.
      * Formula: rate * (1 + rate)^periods / ((1 + rate)^periods - 1)
@@ -82,7 +92,12 @@ public class {class_name} {{
             power.subtract(BigDecimal.ONE), 20, RoundingMode.HALF_UP
         );
     }}
+'''
 
+    PRESENT_VALUE_HELPER = '''
+    // =========================================================================
+    // COBOL INTRINSIC FUNCTION: PRESENT-VALUE
+    // =========================================================================
     /**
      * FUNCTION PRESENT-VALUE - Present value of future cash flows.
      * Formula: sum(value[i] / (1 + rate)^i) for each period
@@ -100,7 +115,6 @@ public class {class_name} {{
         }}
         return total;
     }}
-}}
 '''
 
     VARIABLE_TEMPLATE = "    private BigDecimal {name} = BigDecimal.ZERO;"
@@ -142,12 +156,19 @@ public class {class_name} {{
 
         para_methods = "\n\n".join(para_methods_list)
 
+        # Collect all generated code to check which helpers are used
+        all_code = run_body + "\n" + para_methods
+
+        # Only include helper functions that are actually used
+        helper_functions = self._generate_helper_functions(all_code)
+
         return self.JAVA_CLASS_TEMPLATE.format(
             source_file=ctx.source_file,
             class_name=ctx.class_name,
             variables=var_decls,
             run_body=run_body,
             paragraph_methods=para_methods,
+            helper_functions=helper_functions,
             verified_count=verified_count,
             llm_count=llm_count,
         )
@@ -241,3 +262,23 @@ public class {class_name} {{
             result += part.title()
 
         return result
+
+    def _generate_helper_functions(self, all_code: str) -> str:
+        """Generate only the helper functions that are actually used in the code.
+
+        Checks the generated code for calls to helper functions and only
+        includes those that are needed, keeping the output clean.
+        """
+        helpers = []
+
+        # Check for each helper function call pattern
+        if "functionNumval(" in all_code:
+            helpers.append(self.NUMVAL_HELPER)
+
+        if "annuityFactor(" in all_code:
+            helpers.append(self.ANNUITY_HELPER)
+
+        if "presentValue(" in all_code:
+            helpers.append(self.PRESENT_VALUE_HELPER)
+
+        return "".join(helpers)

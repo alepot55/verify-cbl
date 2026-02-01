@@ -46,6 +46,9 @@ from verify_cbl.translator.types import (
     TranslatedBlock,
     TranslationResult,
     LLMProvider,
+    ProgressPhase,
+    ProgressEvent,
+    ProgressCallback,
 )
 from verify_cbl.translator.context import (
     NameMapper,
@@ -178,6 +181,7 @@ Java statement:"""
         output_path: str | Path,
         audit_path: str | Path | None = None,
         class_name: str | None = None,
+        progress_callback: ProgressCallback | None = None,
     ) -> TranslationResult:
         """Translate a COBOL file to Java.
 
@@ -186,10 +190,20 @@ Java statement:"""
             output_path: Path for output Java file.
             audit_path: Optional path for audit JSON file (for compliance).
             class_name: Optional class name override. If not provided, derived from output_path.
+            progress_callback: Optional callback for real-time progress updates.
 
         Returns:
             TranslationResult with translated code and statistics.
         """
+
+        def emit(phase: ProgressPhase, msg: str, current: int = 0, total: int = 0,
+                 detail: str = "", verified: bool | None = None) -> None:
+            """Helper to emit progress events."""
+            if progress_callback:
+                progress_callback(ProgressEvent(
+                    phase=phase, message=msg, current=current, total=total,
+                    detail=detail, verified=verified
+                ))
         input_path = Path(input_path)
         output_path = Path(output_path)
 
@@ -222,6 +236,7 @@ Java statement:"""
         content = input_path.read_text(encoding="utf-8", errors="replace")
 
         # Step 1: Scan DATA DIVISION for variables
+        emit(ProgressPhase.SCANNING, "Scanning DATA DIVISION for variables...")
         if self.verbose:
             print(f"[1/5] Scanning DATA DIVISION...")
 
@@ -229,26 +244,33 @@ Java statement:"""
         if scan_result.errors:
             result.errors.extend(scan_result.errors)
 
+        emit(ProgressPhase.SCANNING, f"Found {len(scan_result.variables)} variables",
+             detail=f"Variables: {', '.join(v.name for v in scan_result.variables[:5])}{'...' if len(scan_result.variables) > 5 else ''}")
         if self.verbose:
             print(f"      Found {len(scan_result.variables)} variables")
 
         # Step 2: Create Name Mapper (deterministic mapping)
+        emit(ProgressPhase.MAPPING, "Creating COBOL→Java variable mappings...")
         if self.verbose:
             print(f"[2/5] Creating variable name mapping...")
 
         name_mapper = NameMapper()
         name_mapper.add_variables(scan_result.variables)
 
+        emit(ProgressPhase.MAPPING, f"Mapped {len(name_mapper.get_all_java_names())} variables")
         if self.verbose:
             print(f"      Mapped {len(name_mapper.get_all_java_names())} variables")
 
         # Step 3: Parse PROCEDURE DIVISION
+        emit(ProgressPhase.PARSING, "Parsing PROCEDURE DIVISION statements...")
         if self.verbose:
             print(f"[3/5] Parsing PROCEDURE DIVISION...")
 
         paragraphs = self.parser.parse_file(content)
+        total_stmts = sum(len(p.statements) for p in paragraphs)
+        emit(ProgressPhase.PARSING, f"Found {len(paragraphs)} paragraphs, {total_stmts} statements",
+             detail=f"Paragraphs: {', '.join(p.name for p in paragraphs[:3])}{'...' if len(paragraphs) > 3 else ''}")
         if self.verbose:
-            total_stmts = sum(len(p.statements) for p in paragraphs)
             print(f"      Found {len(paragraphs)} paragraphs, {total_stmts} statements")
 
         # Create translation context
@@ -261,19 +283,27 @@ Java statement:"""
         )
 
         # Step 4: Translate each paragraph
+        emit(ProgressPhase.TRANSLATING, "Translating COBOL statements to Java...")
         if self.verbose:
             print(f"[4/5] Translating paragraphs...")
 
         translated_paragraphs: list[tuple[str, str]] = []
-        for para in paragraphs:
-            java_code = self._translate_paragraph(para, ctx, result)
+        stmt_count = 0
+        for para_idx, para in enumerate(paragraphs):
+            emit(ProgressPhase.TRANSLATING,
+                 f"Translating paragraph {para.name}",
+                 current=para_idx + 1, total=len(paragraphs),
+                 detail=f"{len(para.statements)} statements")
+            java_code = self._translate_paragraph(para, ctx, result, emit, stmt_count, total_stmts)
             translated_paragraphs.append((para.name, java_code))
+            stmt_count += len(para.statements)
 
         # Count total statements from translated blocks (not from source statements)
         # This properly counts nested COMPUTEs inside IF-ELSE and PERFORM VARYING
         result.statements_total = len(result.blocks)
 
         # Step 5: Generate Java class
+        emit(ProgressPhase.GENERATING, "Generating Java class structure...")
         if self.verbose:
             print(f"[5/5] Generating Java class...")
 
@@ -311,6 +341,13 @@ Java statement:"""
                 print(f"  Audit saved: {audit_path}")
 
         result.success = True
+
+        # Emit completion
+        emit(ProgressPhase.COMPLETE,
+             f"Translation complete! {result.statements_verified}/{result.statements_total} verified",
+             current=result.statements_total, total=result.statements_total,
+             detail=f"Z3: {result.statements_verified}, LLM: {result.statements_llm}")
+
         if self.verbose:
             print(f"\n{'='*60}")
             print(f"Translation complete!")
@@ -328,6 +365,9 @@ Java statement:"""
         paragraph: CobolParagraph,
         ctx: TranslationContext,
         result: TranslationResult,
+        emit: callable = None,
+        stmt_offset: int = 0,
+        total_stmts: int = 0,
     ) -> str:
         """Translate a single paragraph to Java."""
         java_lines: list[str] = []
@@ -335,7 +375,15 @@ Java statement:"""
         # Group consecutive non-math statements for batch LLM translation
         current_batch: list[CobolStatement] = []
 
-        for stmt in paragraph.statements:
+        for stmt_idx, stmt in enumerate(paragraph.statements):
+            # Emit progress for each statement
+            if emit:
+                global_idx = stmt_offset + stmt_idx + 1
+                stmt_preview = stmt.text[:50] + "..." if len(stmt.text) > 50 else stmt.text
+                phase = ProgressPhase.VERIFYING if stmt.is_verified_math else ProgressPhase.TRANSLATING
+                emit(phase, f"Processing: {stmt_preview}",
+                     current=global_idx, total=total_stmts,
+                     detail=f"Type: {stmt.type.value}")
             if stmt.is_verified_math:
                 # Flush any pending batch
                 if current_batch:

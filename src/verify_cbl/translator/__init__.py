@@ -21,6 +21,9 @@ from verify_cbl.translator.types import (
     TranslatedBlock,
     TranslationResult,
     LLMProvider,
+    ProgressPhase,
+    ProgressEvent,
+    ProgressCallback,
 )
 from verify_cbl.translator.context import (
     NameMapper,
@@ -45,6 +48,10 @@ __all__ = [
     "TranslatedBlock",
     "TranslationResult",
     "LLMProvider",
+    # Progress tracking
+    "ProgressPhase",
+    "ProgressEvent",
+    "ProgressCallback",
     # Context
     "NameMapper",
     "TranslationContext",

@@ -9,6 +9,9 @@
     <a href="#testing"><img src="https://img.shields.io/badge/tests-421%2B-blue.svg" alt="421+ Tests"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="MIT License"></a>
   </p>
+  <p align="center">
+    <a href="https://youtu.be/2Tv3cGaI6PM"><img src="https://img.shields.io/badge/▶_Demo_Video-YouTube-red.svg" alt="Demo Video"></a>
+  </p>
 </p>
 
 ---

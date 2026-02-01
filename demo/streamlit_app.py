@@ -16,6 +16,7 @@ if _src_path.exists() and str(_src_path) not in sys.path:
 try:
     from verify_cbl import FileTranslator
     from verify_cbl.agent import OllamaLLM, OpenAILLM, AnthropicLLM
+    from verify_cbl.translator import ProgressPhase, ProgressEvent
     VERIFY_CBL_AVAILABLE = True
 except ImportError:
     VERIFY_CBL_AVAILABLE = False
@@ -87,7 +88,7 @@ def setup_page():
 
     /* Container */
     .block-container {
-        padding: 1rem 2rem !important;
+        padding: 3rem 2rem 1rem 2rem !important;
         max-width: 1400px;
     }
 
@@ -193,12 +194,55 @@ def do_translation(cobol_content: str):
         return None
 
     try:
-        # Create progress container
-        progress_container = st.empty()
+        # Create progress containers
+        progress_container = st.container()
 
-        with progress_container.status("🔄 Translating COBOL to Java...", expanded=True) as status:
-            st.write("📋 Initializing translator...")
+        with progress_container:
+            # Progress bar and status text
+            progress_bar = st.progress(0, text="Initializing...")
+            status_container = st.empty()
+            detail_container = st.empty()
 
+            # Track state for progress callback
+            progress_state = {"verified": 0, "total": 0}
+
+            def progress_callback(event: ProgressEvent):
+                """Update Streamlit UI with real-time progress."""
+                # Update progress bar
+                if event.total > 0:
+                    pct = event.current / event.total
+                    progress_bar.progress(pct, text=f"{event.phase.emoji} {event.message}")
+                else:
+                    progress_bar.progress(0, text=f"{event.phase.emoji} {event.message}")
+
+                # Update status with phase info
+                phase_color = {
+                    ProgressPhase.SCANNING: "blue",
+                    ProgressPhase.MAPPING: "blue",
+                    ProgressPhase.PARSING: "blue",
+                    ProgressPhase.TRANSLATING: "orange",
+                    ProgressPhase.VERIFYING: "green",
+                    ProgressPhase.GENERATING: "violet",
+                    ProgressPhase.COMPLETE: "green",
+                }.get(event.phase, "gray")
+
+                status_container.markdown(
+                    f":{phase_color}[**{event.phase.description}**] "
+                    f"({event.current}/{event.total})" if event.total > 0 else
+                    f":{phase_color}[**{event.phase.description}**]"
+                )
+
+                # Show detail if available
+                if event.detail:
+                    detail_container.caption(f"📎 {event.detail[:80]}{'...' if len(event.detail) > 80 else ''}")
+
+                # Track verification results
+                if event.verified is not None:
+                    progress_state["total"] += 1
+                    if event.verified:
+                        progress_state["verified"] += 1
+
+            # Initialize translator
             translator = FileTranslator(
                 llm=llm,
                 z3_timeout_ms=2000,
@@ -206,7 +250,7 @@ def do_translation(cobol_content: str):
                 verbose=False
             )
 
-            st.write("📝 Writing temporary files...")
+            # Create temp files
             with tempfile.NamedTemporaryFile(mode="w", suffix=".cbl", delete=False) as f:
                 f.write(cobol_content)
                 temp_cbl = f.name
@@ -217,22 +261,22 @@ def do_translation(cobol_content: str):
                 w.capitalize() for w in source.replace("-", "_").split("_") if w
             ) or "Program"
 
-            st.write("🔍 Scanning DATA DIVISION for variables...")
-            st.write("🧮 Parsing PROCEDURE DIVISION statements...")
-            st.write("🤖 Translating with LLM + Z3 verification...")
-            st.write("⏳ This may take a moment for complex files...")
+            # Run translation with progress callback
+            result = translator.translate_file(
+                temp_cbl, temp_java,
+                class_name=class_name,
+                progress_callback=progress_callback
+            )
 
-            result = translator.translate_file(temp_cbl, temp_java, class_name=class_name)
-
-            st.write("✅ Translation complete!")
-            status.update(label="✅ Translation complete!", state="complete", expanded=False)
-
+            # Cleanup temp files
             os.unlink(temp_cbl)
             if os.path.exists(temp_java):
                 os.unlink(temp_java)
 
-        # Clear progress container after completion
-        progress_container.empty()
+            # Final progress update
+            progress_bar.progress(1.0, text="✅ Translation complete!")
+            status_container.empty()
+            detail_container.empty()
 
         return result
 

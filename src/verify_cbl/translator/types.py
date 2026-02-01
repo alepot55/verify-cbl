@@ -8,10 +8,80 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Protocol, TYPE_CHECKING
+from typing import Protocol, Callable, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from verify_cbl.reporting import AuditRecord
+
+
+# =============================================================================
+# Progress Tracking
+# =============================================================================
+
+
+class ProgressPhase(str, Enum):
+    """Translation phases for progress reporting."""
+
+    SCANNING = "scanning"
+    MAPPING = "mapping"
+    PARSING = "parsing"
+    TRANSLATING = "translating"
+    VERIFYING = "verifying"
+    GENERATING = "generating"
+    COMPLETE = "complete"
+
+    @property
+    def description(self) -> str:
+        """Human-readable description."""
+        return {
+            ProgressPhase.SCANNING: "Scanning DATA DIVISION",
+            ProgressPhase.MAPPING: "Creating variable mappings",
+            ProgressPhase.PARSING: "Parsing PROCEDURE DIVISION",
+            ProgressPhase.TRANSLATING: "Translating statements",
+            ProgressPhase.VERIFYING: "Verifying with Z3/Fuzzing",
+            ProgressPhase.GENERATING: "Generating Java class",
+            ProgressPhase.COMPLETE: "Translation complete",
+        }.get(self, "Processing")
+
+    @property
+    def emoji(self) -> str:
+        """Emoji for this phase."""
+        return {
+            ProgressPhase.SCANNING: "🔍",
+            ProgressPhase.MAPPING: "🗺️",
+            ProgressPhase.PARSING: "📋",
+            ProgressPhase.TRANSLATING: "🔄",
+            ProgressPhase.VERIFYING: "🧮",
+            ProgressPhase.GENERATING: "📝",
+            ProgressPhase.COMPLETE: "✅",
+        }.get(self, "⏳")
+
+
+@dataclass
+class ProgressEvent:
+    """Progress event for real-time feedback.
+
+    Sent to the progress callback during translation to provide
+    visibility into what's happening.
+    """
+
+    phase: ProgressPhase
+    message: str
+    current: int = 0  # Current item (e.g., statement 3)
+    total: int = 0  # Total items (e.g., 10 statements)
+    detail: str = ""  # Extra detail (e.g., COBOL statement text)
+    verified: bool | None = None  # If verifying, was it successful?
+
+    @property
+    def progress_pct(self) -> float:
+        """Progress percentage (0-100)."""
+        if self.total == 0:
+            return 0.0
+        return (self.current / self.total) * 100
+
+
+# Type alias for progress callback
+ProgressCallback = Callable[[ProgressEvent], None]
 
 
 class VerificationLevel(str, Enum):
