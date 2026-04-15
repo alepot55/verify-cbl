@@ -33,7 +33,7 @@ reports = [
 api = [
     "fastapi>=0.109.0",
     "uvicorn[standard]>=0.27.0",
-    "python-multipart>=0.0.7",
+    "python-multipart>=0.0.26",
 ]
 mcp = [
     "mcp>=0.9.0",
@@ -47,7 +47,7 @@ all = [
     "reportlab>=4.0.0",
     "fastapi>=0.109.0",
     "uvicorn[standard]>=0.27.0",
-    "python-multipart>=0.0.7",
+    "python-multipart>=0.0.26",
     "mcp>=0.9.0",
     "streamlit>=1.32.0",
     "pandas>=2.0.0",
