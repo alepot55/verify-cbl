@@ -88,7 +88,7 @@ The model writes one line of Java for each calculation, with `BigDecimal`, the e
 
 These hold for version 0.1.0.
 
-- **"Formal Proof" can be a random search.** Every answer carries that label, in the audit file too. Only `check` without `--hybrid` always means Z3, and it prints TIMEOUT when Z3 has no answer.
+- **"Statistical" is not a proof.** An answer from random inputs carries that label, and "Formal Proof" means Z3. Only `check` without `--hybrid` always uses Z3, and it prints TIMEOUT when Z3 has no answer.
 - **Java arithmetic is taken as exact, then truncated to 2 decimals.** `--java-rounding half_up` assumes rounding. The errors of a real `double` are not seen: `Math.round(amount * 0.22 * 100.0) / 100.0` is proved equal from 70 to 80, but for 73.25 Java gives 16.11 and COBOL 16.12.
 - **`BigDecimal` calls are read by `translate` only.** `check`, `verify-file` and `compare` ignore them without a warning, and report a correct line as different.
 - **`translate` looks at the last rounding only.** `total.divide(new BigDecimal("3")).setScale(2, RoundingMode.HALF_UP)` is marked VERIFIED, and throws an exception when it runs with a total of 1.00.
@@ -220,7 +220,7 @@ pip install -e ".[all,dev]"
 pytest
 ```
 
-This runs 421 tests in about two minutes. One fails, `test_scan_cobol_payroll`: it looks for the Italian names that the sample had before. Four are skipped, three of them because they need an OpenAI or Anthropic key.
+This runs 424 tests in about two minutes. Four are skipped, three of them because they need an OpenAI or Anthropic key.
 
 `src/verify_cbl/engine` holds Z3 and the random search, `parsers` the two languages, `agent` the loop with the model, `translator` the files. `demo` has the web pages, `tests/cobol_samples` and `tests/industrial_cases` 18 COBOL programs. The Dockerfile does not build at present: it copies a folder, `examples`, that is not in the repository.
 

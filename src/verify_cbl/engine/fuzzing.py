@@ -26,7 +26,7 @@ from verify_cbl.ir import (
     UnaryOperator,
     Variable,
 )
-from verify_cbl.reporting import CounterExample, VerificationResult
+from verify_cbl.reporting import CounterExample, VerificationMethod, VerificationResult
 
 
 @dataclass
@@ -505,6 +505,8 @@ class FuzzingEngine:
                     time_ms=elapsed_ms,
                     expr_a=repr(expr_a),
                     expr_b=repr(expr_b),
+                    method=VerificationMethod.FUZZING,
+                    fuzzing_iterations=self.num_iterations,
                 )
 
         # No drift found in all iterations
@@ -514,6 +516,8 @@ class FuzzingEngine:
             time_ms=elapsed_ms,
             expr_a=repr(expr_a),
             expr_b=repr(expr_b),
+            method=VerificationMethod.FUZZING,
+            fuzzing_iterations=self.num_iterations,
         )
 
 
@@ -622,6 +626,8 @@ class RoundingFuzzer:
                     time_ms=elapsed_ms,
                     expr_a=repr(expr_a),
                     expr_b=repr(expr_b),
+                    method=VerificationMethod.FUZZING,
+                    fuzzing_iterations=self.num_iterations,
                 )
 
         # No drift found
@@ -631,4 +637,6 @@ class RoundingFuzzer:
             time_ms=elapsed_ms,
             expr_a=repr(expr_a),
             expr_b=repr(expr_b),
+            method=VerificationMethod.FUZZING,
+            fuzzing_iterations=self.num_iterations,
         )
