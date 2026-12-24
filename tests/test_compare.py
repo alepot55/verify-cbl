@@ -378,9 +378,9 @@ class TestIntegrationWithIndustrialCases:
 
         # Should find all variables
         var_names = {v.name for v in result.variables}
-        assert "WS-ORE-ORDINARIE" in var_names
-        assert "WS-LORDO-TOTALE" in var_names
-        assert "WS-NETTO" in var_names
+        assert "WS-REGULAR-HOURS" in var_names
+        assert "WS-TOTAL-GROSS" in var_names
+        assert "WS-NET-PAY" in var_names
 
     def test_extract_java_payroll(self, payroll_java_wrong_path: Path) -> None:
         """Test extracting Java statements from payroll file."""

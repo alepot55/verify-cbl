@@ -38,7 +38,7 @@ from verify_cbl.parsers import (
     StatementClassifier,
     ProcedureDivisionParser,
 )
-from verify_cbl.reporting import AuditRecord, StatementAudit
+from verify_cbl.reporting import AuditRecord, StatementAudit, VerificationMethod
 from verify_cbl.scanners import DataDivisionScanner
 
 from verify_cbl.translator.types import (
@@ -473,15 +473,13 @@ Java statement:"""
                 )
 
                 # Determine verification level based on method
-                if agent_result.final_method and agent_result.final_method.value == "formal":
-                    level = VerificationLevel.PROVEN
-                else:
-                    level = VerificationLevel.PROVEN_HYBRID
+                proved = agent_result.final_method == VerificationMethod.FORMAL
+                level = VerificationLevel.PROVEN if proved else VerificationLevel.STATISTICAL
 
                 block = TranslatedBlock(
                     java_code=java_code,
                     original_cobol=stmt.text,
-                    verification_method="formal" if agent_result.final_method else "hybrid",
+                    verification_method="formal" if proved else "hybrid",
                     verification_level=level,
                     was_verified=True,
                     verification_passed=True,
