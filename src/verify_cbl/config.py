@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
-from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -56,12 +55,10 @@ class AgentConfig:
 
     Attributes:
         max_attempts: Maximum self-correction attempts before giving up.
-        chained_drift_tolerance: Acceptable drift for chained calculations.
         intermediate_var_patterns: Regex patterns for intermediate variables.
     """
 
     max_attempts: int = 5
-    chained_drift_tolerance: Decimal = field(default_factory=lambda: Decimal("0.05"))
     intermediate_var_patterns: list[str] = field(
         default_factory=lambda: [
             r"WS-STEP-\d+",
@@ -80,9 +77,6 @@ class AgentConfig:
         """Validate configuration values."""
         if self.max_attempts < 1:
             msg = "max_attempts must be at least 1"
-            raise ConfigError(msg)
-        if self.chained_drift_tolerance < 0:
-            msg = "chained_drift_tolerance must be non-negative"
             raise ConfigError(msg)
 
 
@@ -177,8 +171,6 @@ class MigrationConfig:
         # Agent config
         if max_attempts := os.environ.get(f"{prefix}MAX_ATTEMPTS"):
             config.agent.max_attempts = int(max_attempts)
-        if drift_tol := os.environ.get(f"{prefix}CHAINED_DRIFT_TOLERANCE"):
-            config.agent.chained_drift_tolerance = Decimal(drift_tol)
 
         # Translator config
         if max_math := os.environ.get(f"{prefix}MAX_MATH_ATTEMPTS"):
@@ -200,12 +192,6 @@ class MigrationConfig:
         agent_data = data.get("agent", {})
         translator_data = data.get("translator", {})
 
-        # Handle Decimal conversion for drift tolerance
-        if "chained_drift_tolerance" in agent_data:
-            agent_data["chained_drift_tolerance"] = Decimal(
-                str(agent_data["chained_drift_tolerance"])
-            )
-
         return cls(
             engine=EngineConfig(**engine_data),
             agent=AgentConfig(**agent_data),
@@ -226,7 +212,6 @@ class MigrationConfig:
             },
             "agent": {
                 "max_attempts": self.agent.max_attempts,
-                "chained_drift_tolerance": str(self.agent.chained_drift_tolerance),
                 "intermediate_var_patterns": self.agent.intermediate_var_patterns,
             },
             "translator": {

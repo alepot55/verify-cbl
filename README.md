@@ -33,7 +33,7 @@ It needs Python 3.12 or later. The last lines:
  Difference               0.01 (1 cents)
 ```
 
-`9(5)V99` is COBOL for five digits and two decimals. The tool assumes that the Java result is then cut to two decimals: `--java-rounding` changes that.
+`9(5)V99` is COBOL for five digits and two decimals. This line of Java does not round, so the tool assumes that its result is then cut to two decimals: `--java-rounding` changes that. A line with `setScale` is read as it is written.
 
 Z3, a solver for equations and logic, searches the amounts from 60.00 to 70.00. It returns one on which the two differ, or proves that there is none. Another version of Z3 can return another amount.
 
@@ -73,7 +73,7 @@ verify-cbl translate \
   -o Payroll.java --audit audit.json --llm ollama
 ```
 
-The model writes one line of Java for each calculation, with `BigDecimal`, the exact decimal type of Java. If the check fails, the model is told why and tries again, three times in all. After that the line stays in the Java under `LLM output NOT verified`, and the command exits with 0 all the same. **How often a model gets it right was never measured.**
+The model writes one line of Java for each calculation, with `BigDecimal`, the exact decimal type of Java. If the check fails, the model is told why and tries again, three times in all. After that the line stays in the Java under `LLM output NOT verified`, the terminal lists it, and the command exits with 1. **How often a model gets it right was never measured.**
 
 | `--llm` | What it needs |
 | --- | --- |
@@ -82,20 +82,15 @@ The model writes one line of Java for each calculation, with `BigDecimal`, the e
 | `openai` | `pip install openai`, `OPENAI_API_KEY`, and a `--model` that accepts `temperature` and `max_tokens` |
 | `anthropic` | `pip install anthropic`, `ANTHROPIC_API_KEY`, and a `--model`, such as `claude-haiku-4-5-20251001` |
 
-`openai` and `anthropic` send the COBOL statements to that service. Their default models have been retired, so name one.
+`openai` and `anthropic` send the COBOL statements to that service. They have no default model.
 
 ## Limits
 
-These hold for version 0.1.0.
-
 - **"Statistical" is not a proof.** An answer from random inputs carries that label, and "Formal Proof" means Z3. Only `check` without `--hybrid` always uses Z3, and it prints TIMEOUT when Z3 has no answer.
-- **Java arithmetic is taken as exact, then truncated to 2 decimals.** `--java-rounding half_up` assumes rounding. The errors of a real `double` are not seen: `Math.round(amount * 0.22 * 100.0) / 100.0` is proved equal from 70 to 80, but for 73.25 Java gives 16.11 and COBOL 16.12.
-- **`BigDecimal` calls are read by `translate` only.** `check`, `verify-file` and `compare` ignore them without a warning, and report a correct line as different.
-- **`translate` looks at the last rounding only.** `total.divide(new BigDecimal("3")).setScale(2, RoundingMode.HALF_UP)` is marked VERIFIED, and throws an exception when it runs with a total of 1.00.
-- **`translate` lets some differences below 5 cents pass** and marks the line VERIFIED. It does so for names it takes for intermediate results, such as `WS-TEMP-1`, and for formulas with three or more `WS-` variables and at least two `*` or `/`, such as `WS-AMOUNT * WS-RATE * WS-DAYS / 365`.
+- **Java arithmetic is taken as exact.** The errors of a real `double` are not seen: `Math.round(amount * 0.22 * 100.0) / 100.0` is proved equal from 70 to 80, but for 73.25 Java gives 16.11 and COBOL 16.12.
+- **A line of Java can round once, at the end.** With a `setScale` in the middle, or a `divide` that can throw an exception, the tool stops with an error and gives no answer.
 - **`translate` reads only simple `IF` blocks.** With a `COMPUTE` inside, the Java compiles only if the condition is one `>` or `<` between two variables and each branch is a single `COMPUTE`.
-- **`translate` drops a `MOVE` inside a `PERFORM VARYING` loop with a calculation.** This assignment becomes a comment, so the Java compiles and does something else.
-- **`batch` and `compare` cut a statement at its first period.** They read `AMOUNT * 0.22.` as `AMOUNT * 0.`, and `batch` then finds no difference. Use `check`, or `verify-file` with a comment in the Java.
+- **In a `PERFORM VARYING` loop `translate` writes calculations and `MOVE`.** Any other statement becomes a `TODO` comment, and the command exits with 1.
 
 ## Reference
 
@@ -107,10 +102,10 @@ These hold for version 0.1.0.
 | --- | --- |
 | `check` | Compares one `COMPUTE` with one line of Java. Exits with 0 only if they are equal |
 | `verify-file --cobol a.cbl --java A.java` | Compares each Java line that follows a comment `// @VERIFY-COBOL: COMPUTE ... .` with that statement. Random inputs after 2 seconds. Add `--discrete` |
-| `translate -s a.cbl -o A.java` | Translates a file. `--audit f.json` saves each statement with its Java and whether the check passed. In an `IF` or a loop only this file and the terminal say that a line failed |
+| `translate -s a.cbl -o A.java` | Translates a file. `--audit f.json` saves each statement with its Java and whether the check passed. Exits with 0 only if every calculation passed the check |
 | `auto-translate "COMPUTE ... ."` | Translates one statement and prints every attempt. `--llm` is `mock` or `ollama` |
 | `scan a.cbl` | Lists the numeric variables of a file, ready for `--cobol-vars` |
-| `compare --cobol a.cbl --java A.java` | Matches the statements by name. It skips a `COMPUTE` that takes more than one line |
+| `compare --cobol a.cbl --java A.java` | Matches the statements by name |
 | `batch a.cbl -o r.json` | Compares each statement with its own truncated copy. It reads no Java |
 | `demo`, `info` | Three examples in the terminal, and a list of features |
 | `demo-web`, `demo-streamlit` | A web page and a Streamlit app, from a clone only. The second needs the extra `demo` |
@@ -125,11 +120,10 @@ These hold for version 0.1.0.
 | `--discrete` | Keeps to the decimals of the PIC. Without it, and without `--java-vars`, an answer can be 40.159 |
 | `--timeout` | Milliseconds for Z3, 10000 by default |
 | `--hybrid`, `--fuzzing-iterations` | 2 seconds of Z3 at most, then random inputs, 100,000 by default |
-| `--java-rounding`, `--scale` | `down` by default, `half_up`, `floor`, `ceil` or `none`, at 2 decimals |
+| `--java-rounding`, `--scale` | For a line of Java that does not round. `down` by default, `half_up`, `floor`, `ceil` or `none`, at 2 decimals |
 | `--debug` | Prints the formulas given to Z3. Not with `--hybrid` |
-| `--precise` | Should model a `double`. It stops with an error |
 
-In Java `check` reads `+ - * /`, brackets and `Math.round`, `floor` and `ceil`. A variable has its COBOL name, in capitals or small letters. `verify-file` and `compare` also read `grossPay` for `WS-GROSS-PAY`.
+In Java the tool reads `+ - * /`, brackets, `Math.round`, `floor` and `ceil`, and the `add`, `subtract`, `multiply`, `divide`, `pow` and `setScale` of `BigDecimal`. A variable has its COBOL name, in capitals or small letters. `verify-file` and `compare` also read `grossPay` for `WS-GROSS-PAY`.
 
 </details>
 
@@ -141,7 +135,7 @@ In Java `check` reads `+ - * /`, brackets and `Math.round`, `floor` and `ceil`. 
 | --- | --- |
 | `COMPUTE`, `ADD`, `SUBTRACT`, `MULTIPLY`, `DIVIDE` | Checked |
 | `IF` and `PERFORM VARYING` around a `COMPUTE` | The `COMPUTE` is checked, the condition is not. See the limits above |
-| `FUNCTION NUMVAL`, `ANNUITY`, `PRESENT-VALUE` | Written from a template, marked VERIFIED without a check |
+| `FUNCTION NUMVAL`, `ANNUITY`, `PRESENT-VALUE` | Written from a template, not checked. The command exits with 1 |
 | `MOVE`, `DISPLAY` and the rest | Not checked |
 
 | COBOL | Meaning |
@@ -151,7 +145,7 @@ In Java `check` reads `+ - * /`, brackets and `Math.round`, `floor` and `ceil`. 
 | `ROUNDED` | Nearest value, half away from zero: `RoundingMode.HALF_UP` |
 | no `ROUNDED` | Truncated: `RoundingMode.DOWN` |
 
-`translate` takes the range of each variable from its PIC. It does not rename a variable whose name is a Java keyword: `WS-FINAL` gives a class that does not compile.
+`translate` takes the range of each variable from its PIC. A name that is a Java keyword gets an underscore: `WS-FINAL` becomes `final_`.
 
 </details>
 
@@ -196,7 +190,7 @@ print("sampled" if engine.stats["fuzzing_fallback"] else "settled by Z3")
 
 ```bash
 pip install -e ".[api]"
-verify-cbl serve --host 127.0.0.1
+verify-cbl serve
 # in another terminal
 curl -X POST http://127.0.0.1:8000/check \
   -H "Content-Type: application/json" \
@@ -205,9 +199,9 @@ curl -X POST http://127.0.0.1:8000/check \
        "java": "amount * 0.22"}'
 ```
 
-`GET /health`, and `POST` on `/check`, `/translate`, `/compare` and `/batch`, described at `/docs`. Without `--host` it listens on every network interface, and it asks for no password.
+`GET /health`, and `POST` on `/check`, `/translate`, `/compare` and `/batch`, described at `/docs`. It asks for no password, so it listens on this computer only. `--host 0.0.0.0` opens it to the network.
 
-`verify-cbl mcp-server` offers `verify_cobol_java`, `translate_cobol_statement` and `analyze_cobol_file` to an MCP client. It works with `pip install "mcp==1.26.0"` and stops at the start with 2.4.
+`verify-cbl mcp-server` offers `verify_cobol_java`, `translate_cobol_statement` and `analyze_cobol_file` to an MCP client. It needs `pip install -e ".[mcp]"`.
 
 </details>
 
@@ -220,9 +214,9 @@ pip install -e ".[all,dev]"
 pytest
 ```
 
-This runs 424 tests in about two minutes. Four are skipped, three of them because they need an OpenAI or Anthropic key.
+This runs 444 tests in about two minutes. Four are skipped, three of them because they need an OpenAI or Anthropic key. The same tests run on every pull request, which also compiles the Java of the 18 sample programs and builds the Docker image.
 
-`src/verify_cbl/engine` holds Z3 and the random search, `parsers` the two languages, `agent` the loop with the model, `translator` the files. `demo` has the web pages, `tests/cobol_samples` and `tests/industrial_cases` 18 COBOL programs. The Dockerfile does not build at present: it copies a folder, `examples`, that is not in the repository.
+`src/verify_cbl/engine` holds Z3 and the random search, `parsers` the two languages, `agent` the loop with the model, `translator` the files. `demo` has the web pages, `tests/cobol_samples` and `tests/industrial_cases` 18 COBOL programs. `docker build -t verify-cbl .` makes an image of the command, and `--target api` one of the REST API.
 
 [draw.py](.github/readme/draw.py) draws both figures.
 

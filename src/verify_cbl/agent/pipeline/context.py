@@ -158,11 +158,5 @@ class VerificationContext:
     verification_result: "VerificationResult | None" = None
     """Result from Z3/Fuzzer verification."""
 
-    small_drift_accepted: bool = False
-    """Whether small drift was accepted for chained calculation."""
-
-    drift_warning: str | None = None
-    """Warning message about accepted drift."""
-
     overflow_warning: str | None = None
     """Warning message about potential overflow."""

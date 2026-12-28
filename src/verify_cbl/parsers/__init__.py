@@ -27,6 +27,8 @@ from verify_cbl.parsers.java import (
     JavaVariableInfo,
     parse_java_rounding_pattern,
 )
+from verify_cbl.parsers.java_reader import JavaReading, read_java, unread_rounding
+from verify_cbl.parsers.statement_finder import find_computes
 from verify_cbl.parsers.statement_types import (
     StatementType,
     CobolStatement,
@@ -65,4 +67,9 @@ __all__ = [
     "JavaVariableInfo",
     "JavaAssignment",
     "parse_java_rounding_pattern",
+    "JavaReading",
+    "read_java",
+    "unread_rounding",
+    # Sources
+    "find_computes",
 ]

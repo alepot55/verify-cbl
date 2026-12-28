@@ -528,6 +528,9 @@ class JavaMathParser:
         if self._check(JavaTokenType.SEMICOLON):
             self._advance_token()
 
+        # Anything left was not understood, so the expression is not the whole line
+        self._expect(JavaTokenType.EOF, "Unexpected text after the expression")
+
         return JavaAssignment(
             target=target,
             expression=expression,

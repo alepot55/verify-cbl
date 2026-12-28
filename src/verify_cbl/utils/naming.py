@@ -21,6 +21,15 @@ import re
 # Common COBOL variable prefixes to remove
 COBOL_PREFIXES = ("WS-", "WK-", "W-")
 
+# Words that Java does not accept as the name of a variable
+JAVA_KEYWORDS = frozenset(
+    "abstract assert boolean break byte case catch char class const continue default do double "
+    "else enum extends false final finally float for goto if implements import instanceof int "
+    "interface long native new null package private protected public return short static "
+    "strictfp super switch synchronized this throw throws transient true try void volatile "
+    "while _".split()
+)
+
 
 def cobol_to_java_name(cobol_name: str) -> str:
     """Convert a COBOL variable name to Java camelCase.
@@ -43,6 +52,8 @@ def cobol_to_java_name(cobol_name: str) -> str:
         'totalDue'
         >>> cobol_to_java_name("AMOUNT")
         'amount'
+        >>> cobol_to_java_name("WS-FINAL")
+        'final_'
     """
     name = cobol_name.upper()
 
@@ -61,7 +72,7 @@ def cobol_to_java_name(cobol_name: str) -> str:
         if part:  # Skip empty parts
             result += part.title()
 
-    return result
+    return f"{result}_" if result in JAVA_KEYWORDS else result
 
 
 def parse_cobol_vars_string(cobol_vars: str) -> dict[str, str]:

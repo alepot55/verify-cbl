@@ -32,6 +32,8 @@ from verify_cbl.parsers import (
     JavaSymbolTable,
     JavaVariableInfo,
     SymbolTable,
+    find_computes,
+    read_java,
 )
 from verify_cbl.reporting import Severity, VerificationMethod, VerificationResult
 from verify_cbl.utils.naming import cobol_to_java_name
@@ -106,7 +108,6 @@ def parse_java_vars(
     vars_str: str | None,
     cobol_symbols: SymbolTable,
     *,
-    use_float64: bool = False,
     use_discrete: bool = False,
 ) -> list[Variable]:
     """Create shared input variables from COBOL definitions.
@@ -119,12 +120,10 @@ def parse_java_vars(
     Args:
         vars_str: Optional explicit variable definitions.
         cobol_symbols: COBOL symbol table to derive variables from.
-        use_float64: If True, use FLOAT64 (IEEE 754) for precise modeling.
-                     Slower but detects actual floating-point precision loss.
         use_discrete: If True, constrain inputs to valid COBOL discrete values.
                       Slower but counter-examples are valid COBOL values.
     """
-    numeric_type = NumericType.FLOAT64 if use_float64 else NumericType.DECIMAL
+    numeric_type = NumericType.DECIMAL
 
     if not vars_str:
         # Use COBOL variable names with constrained range for fast Z3 solving
@@ -339,15 +338,6 @@ def check(
             help="Show Z3 S-expressions and debug information.",
         ),
     ] = False,
-    precise: Annotated[
-        bool,
-        typer.Option(
-            "--precise",
-            "-p",
-            help="Use IEEE 754 FLOAT64 for Java (slower but detects precision loss). "
-            "Default uses DECIMAL for fast rounding-difference detection.",
-        ),
-    ] = False,
     discrete: Annotated[
         bool,
         typer.Option(
@@ -398,7 +388,7 @@ def check(
 
     # Build shared inputs first (we need them for Java symbol table)
     shared_inputs = parse_java_vars(
-        java_vars, cobol_symbols, use_float64=precise, use_discrete=discrete
+        java_vars, cobol_symbols, use_discrete=discrete
     )
 
     # Build Java symbol table from shared inputs
@@ -406,7 +396,7 @@ def check(
     # so Java expressions work regardless of case
     from verify_cbl.parsers import JavaSymbolTable, JavaVariableInfo
 
-    java_numeric_type = NumericType.FLOAT64 if precise else NumericType.DECIMAL
+    java_numeric_type = NumericType.DECIMAL
     java_symbols = JavaSymbolTable(default_type=java_numeric_type)
     for var in shared_inputs:
         # Define with uppercase name (to match Z3 vars)
@@ -429,23 +419,13 @@ def check(
             java_symbols._variables[var.name.lower()] = lower_info
 
     # Parse Java
-    # In fast mode (not precise), strip Java type keywords to force DECIMAL
-    java_code = java
-    if not precise:
-        # Remove type keywords that would switch to FLOAT64
-        for type_kw in ["double ", "float ", "Double ", "Float "]:
-            java_code = java_code.replace(type_kw, "")
-
     java_parser = JavaMathParser(
         symbol_table=java_symbols,
         default_type=java_numeric_type,
         auto_declare=False,  # Don't auto-declare, use our symbol table
     )
     try:
-        java_result = java_parser.parse(java_code)
-        java_expr = java_result.expression
-
-        # Apply rounding if specified
+        # Rounding to assume when the line itself does not round
         rounding_modes = {
             "none": None,
             "down": RoundingMode.DOWN,
@@ -454,14 +434,15 @@ def check(
             "ceil": RoundingMode.CEILING,
         }
 
-        rounding_mode = rounding_modes.get(java_rounding.lower())
-        if rounding_mode is not None:
+        reading = read_java(java, rounding_modes.get(java_rounding.lower()), rounding_scale)
+        java_expr = java_parser.parse(reading.code).expression
+        if reading.rounding is not None:
             from verify_cbl.ir import RoundingOp
 
             java_expr = RoundingOp(
                 operand=java_expr,
-                scale=rounding_scale,
-                mode=rounding_mode,
+                scale=reading.scale,
+                mode=reading.rounding,
             )
 
     except JavaParseError as e:
@@ -1022,27 +1003,22 @@ def verify_file(
                     )
                     java_symbols._variables[java_name] = java_info
 
-                # Strip type keywords
-                java_code = annotation.java_expression
-                for type_kw in ["double ", "float ", "Double ", "Float ", "BigDecimal "]:
-                    java_code = java_code.replace(type_kw, "")
-
+                reading = read_java(annotation.java_expression, rounding_mode)
                 java_parser = JavaMathParser(
                     symbol_table=java_symbols,
                     default_type=NumericType.DECIMAL,
                     auto_declare=True,  # Auto-declare Java variables not in COBOL
                 )
-                java_result = java_parser.parse(java_code)
-                java_expr = java_result.expression
+                java_expr = java_parser.parse(reading.code).expression
 
                 # Apply rounding
-                if rounding_mode is not None:
+                if reading.rounding is not None:
                     from verify_cbl.ir import RoundingOp
 
                     java_expr = RoundingOp(
                         operand=java_expr,
-                        scale=2,
-                        mode=rounding_mode,
+                        scale=reading.scale,
+                        mode=reading.rounding,
                     )
 
                 # Verify - use hybrid verifier if requested (default)
@@ -1223,17 +1199,13 @@ def batch(
     statements = []
 
     # Extract COMPUTE and MOVE statements
-    compute_pattern = re.compile(
-        r'COMPUTE\s+[\w-]+\s+(?:ROUNDED\s+)?=\s+[^.]+\.',
-        re.IGNORECASE | re.MULTILINE
-    )
     move_pattern = re.compile(
         r'MOVE\s+[\w.-]+\s+TO\s+[\w-]+\.',
         re.IGNORECASE | re.MULTILINE
     )
 
-    for match in compute_pattern.finditer(content):
-        statements.append(('COMPUTE', match.group().strip()))
+    for text, _ in find_computes(content):
+        statements.append(('COMPUTE', text))
     for match in move_pattern.finditer(content):
         statements.append(('MOVE', match.group().strip()))
 
@@ -1460,25 +1432,18 @@ def auto_translate(
 
     # Create appropriate LLM backend
     if llm_backend.lower() == "ollama":
-        try:
-            from verify_cbl.agent import OllamaLLM
+        from verify_cbl.agent import OllamaLLM
 
-            # Handle both "deepseek-coder-v2" and "ollama/deepseek-coder-v2" formats
-            model_name = model if model.startswith("ollama/") else f"ollama/{model}"
-            display_model = model.replace("ollama/", "")
+        # Handle both "deepseek-coder-v2" and "ollama/deepseek-coder-v2" formats
+        model_name = model if model.startswith("ollama/") else f"ollama/{model}"
+        display_model = model.replace("ollama/", "")
 
-            llm = OllamaLLM(
-                model=model_name,
-                api_base=api_base,
-                temperature=0.0,
-            )
-            backend_info = f"Ollama ({display_model})"
-        except ImportError:
-            error_console.print(
-                "[red]Error:[/red] litellm is required for Ollama integration.\n"
-                "Install with: [cyan]pip install litellm[/cyan]"
-            )
-            raise typer.Exit(1)
+        llm = OllamaLLM(
+            model=model_name,
+            api_base=api_base,
+            temperature=0.0,
+        )
+        backend_info = f"Ollama ({display_model})"
     else:
         llm = MockLLM()
         backend_info = "Mock (Demo)"
@@ -1656,7 +1621,7 @@ def translate(
         str,
         typer.Option(
             "--model",
-            help="Model name (e.g., 'deepseek-coder-v2', 'gpt-4-turbo', 'claude-3-5-sonnet').",
+            help="Model name. Needed for openai and anthropic.",
         ),
     ] = "",
     api_base: Annotated[
@@ -1711,7 +1676,7 @@ def translate(
         verify-cbl translate -s payroll.cbl -o Payroll.java --llm ollama
 
         # OpenAI GPT-4:
-        verify-cbl translate -s payroll.cbl -o Payroll.java --llm openai --model gpt-4-turbo
+        verify-cbl translate -s payroll.cbl -o Payroll.java --llm openai --model NAME
 
         # Anthropic Claude:
         verify-cbl translate -s payroll.cbl -o Payroll.java --llm anthropic
@@ -1740,35 +1705,31 @@ def translate(
     backend_info = ""
 
     backend = llm_backend.lower()
+    if backend in ("openai", "anthropic") and not model:
+        error_console.print(f"[red]Error:[/red] name a model with --model for {backend}.")
+        raise typer.Exit(1)
+
     if backend == "ollama":
-        try:
-            from verify_cbl.agent import OllamaLLM
+        from verify_cbl.agent import OllamaLLM
 
-            model_name = model or "deepseek-coder-v2"
-            if not model_name.startswith("ollama/"):
-                model_name = f"ollama/{model_name}"
-            display_model = model_name.replace("ollama/", "")
+        model_name = model or "deepseek-coder-v2"
+        if not model_name.startswith("ollama/"):
+            model_name = f"ollama/{model_name}"
+        display_model = model_name.replace("ollama/", "")
 
-            llm = OllamaLLM(
-                model=model_name,
-                api_base=api_base,
-                temperature=0.0,
-            )
-            backend_info = f"Ollama ({display_model})"
-        except ImportError:
-            error_console.print(
-                "[red]Error:[/red] litellm required for Ollama.\n"
-                "Install: [cyan]pip install litellm[/cyan]"
-            )
-            raise typer.Exit(1)
+        llm = OllamaLLM(
+            model=model_name,
+            api_base=api_base,
+            temperature=0.0,
+        )
+        backend_info = f"Ollama ({display_model})"
 
     elif backend == "openai":
         try:
             from verify_cbl.agent import OpenAILLM
 
-            model_name = model or "gpt-4-turbo-preview"
-            llm = OpenAILLM(model=model_name, temperature=0.0)
-            backend_info = f"OpenAI ({model_name})"
+            llm = OpenAILLM(model=model, temperature=0.0)
+            backend_info = f"OpenAI ({model})"
         except ImportError:
             error_console.print(
                 "[red]Error:[/red] openai required.\n"
@@ -1788,9 +1749,8 @@ def translate(
         try:
             from verify_cbl.agent import AnthropicLLM
 
-            model_name = model or "claude-3-5-sonnet-20241022"
-            llm = AnthropicLLM(model=model_name, temperature=0.0)
-            backend_info = f"Anthropic ({model_name})"
+            llm = AnthropicLLM(model=model, temperature=0.0)
+            backend_info = f"Anthropic ({model})"
         except ImportError:
             error_console.print(
                 "[red]Error:[/red] anthropic required.\n"
@@ -1844,13 +1804,19 @@ def translate(
         )
 
         # Show summary
+        unverified = bool(result.verification_failures)
+        title = (
+            "[bold yellow]⚠ Translated, with lines NOT verified[/bold yellow]"
+            if unverified
+            else "[bold green]✅ Translation Complete[/bold green]"
+        )
         console.print(
             Panel.fit(
-                f"[bold green]✅ Translation Complete[/bold green]\n\n"
+                f"{title}\n\n"
                 f"Total statements:  {result.statements_total}\n"
-                f"Z3 verified:       {result.statements_verified} ({verification_rate:.0f}%)\n"
+                f"Verified:          {result.statements_verified} ({verification_rate:.0f}%)\n"
                 f"LLM translated:    {result.statements_llm}",
-                border_style="green",
+                border_style="yellow" if unverified else "green",
             )
         )
 
@@ -1885,14 +1851,7 @@ def translate(
 
                 # Extract COMPUTE statements
                 cobol_content = source_path.read_text(encoding="utf-8", errors="replace")
-                compute_pattern = re.compile(
-                    r"COMPUTE\s+[A-Z][A-Z0-9\-]*\s+(?:ROUNDED\s+)?=\s*[^.]+\.",
-                    re.IGNORECASE | re.MULTILINE,
-                )
-                cobol_statements: list[tuple[str, int]] = []
-                for i, line in enumerate(cobol_content.split("\n"), 1):
-                    for match in compute_pattern.finditer(line):
-                        cobol_statements.append((match.group().strip(), i))
+                cobol_statements = find_computes(cobol_content)
 
                 # Extract Java statements
                 java_extractor = JavaStatementExtractor()
@@ -1942,6 +1901,10 @@ def translate(
                 console.print(f"  {err}")
 
     console.print()
+
+    # A script that calls this must not take an unverified file for a good one
+    if not result.success or result.verification_failures:
+        raise typer.Exit(1)
 
 
 @app.command()
@@ -2067,16 +2030,7 @@ def compare(
 
     # Extract COMPUTE statements from COBOL
     cobol_content = cobol_path.read_text(encoding="utf-8", errors="replace")
-    compute_pattern = re.compile(
-        r"COMPUTE\s+[A-Z][A-Z0-9\-]*\s+(?:ROUNDED\s+)?=\s*[^.]+\.",
-        re.IGNORECASE | re.MULTILINE,
-    )
-
-    cobol_statements: list[tuple[str, int]] = []
-    for i, line in enumerate(cobol_content.split("\n"), 1):
-        for match in compute_pattern.finditer(line):
-            stmt = match.group().strip()
-            cobol_statements.append((stmt, i))
+    cobol_statements = find_computes(cobol_content)
 
     console.print(f"[dim]Found {len(cobol_statements)} COBOL COMPUTE statements.[/dim]")
 
@@ -2178,9 +2132,9 @@ def serve(
         typer.Option(
             "--host",
             "-h",
-            help="Host to bind the server to.",
+            help="Host to bind the server to. It asks for no password: 0.0.0.0 opens it to the network.",
         ),
-    ] = "0.0.0.0",
+    ] = "127.0.0.1",
     port: Annotated[
         int,
         typer.Option(
@@ -2215,7 +2169,7 @@ def serve(
         verify-cbl serve
 
         # Custom port and host
-        verify-cbl serve --port 9000 --host 127.0.0.1
+        verify-cbl serve --port 9000 --host 0.0.0.0
 
         # Development mode with auto-reload
         verify-cbl serve --reload

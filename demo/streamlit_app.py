@@ -134,17 +134,11 @@ def render_sidebar():
 
         elif provider == "OpenAI":
             st.session_state.openai_key = st.text_input("API Key", type="password")
-            st.session_state.openai_model = st.selectbox(
-                "Model",
-                ["gpt-4-turbo", "gpt-4", "gpt-3.5-turbo"]
-            )
+            st.session_state.openai_model = st.text_input("Model")
 
         else:
             st.session_state.anthropic_key = st.text_input("API Key", type="password")
-            st.session_state.anthropic_model = st.selectbox(
-                "Model",
-                ["claude-3-5-sonnet-20241022", "claude-3-opus-20240229"]
-            )
+            st.session_state.anthropic_model = st.text_input("Model")
 
         st.markdown("---")
         st.caption("[Documentation](https://github.com/alepot55/verify-cbl)")
@@ -162,18 +156,20 @@ def get_llm():
             )
         elif provider == "OpenAI":
             key = st.session_state.get("openai_key", "")
-            if not key:
+            model = st.session_state.get("openai_model", "")
+            if not key or not model:
                 return None
             return OpenAILLM(
-                model=st.session_state.get("openai_model", "gpt-4-turbo"),
+                model=model,
                 api_key=key
             )
         else:
             key = st.session_state.get("anthropic_key", "")
-            if not key:
+            model = st.session_state.get("anthropic_model", "")
+            if not key or not model:
                 return None
             return AnthropicLLM(
-                model=st.session_state.get("anthropic_model", "claude-3-5-sonnet-20241022"),
+                model=model,
                 api_key=key
             )
     except Exception:
@@ -309,8 +305,7 @@ def render_verification_details(result):
         method = getattr(block, 'verification_method', 'unknown')
         passed = getattr(block, 'verification_passed', False)
 
-        if 'formal' in method or 'proven' in method.lower() or method == 'template':
-            # Template = deterministically correct COBOL intrinsic functions
+        if 'formal' in method or 'proven' in method.lower():
             z3_count += 1
         elif 'fuzzing' in method or 'hybrid' in method:
             fuzzing_count += 1
@@ -369,12 +364,14 @@ def render_verification_details(result):
             error_msg = getattr(block, 'error_message', '')
 
             # Badge and description
-            if 'formal' in method or 'proven' in method.lower() or method == 'template':
-                badge = ":green[✓ Z3]" if method != 'template' else ":green[✓ TPL]"
+            if 'formal' in method or 'proven' in method.lower():
+                badge = ":green[✓ Z3]"
             elif 'fuzzing' in method or 'hybrid' in method:
                 badge = ":orange[✓ FUZZ]"
             elif 'llm_only' in method:
                 badge = ":blue[→ LLM]"  # Arrow indicates "translated"
+            elif method == 'template':
+                badge = ":orange[? TPL]"
             elif not passed:
                 badge = ":red[✗ ERR]"
             else:
@@ -428,7 +425,7 @@ def render_roi_analysis(result):
             method = getattr(block, 'verification_method', 'unknown')
             if 'llm_only' in method:
                 non_math += 1
-            elif 'formal' in method or 'proven' in method.lower() or 'fuzzing' in method or 'hybrid' in method or method == 'template':
+            elif 'formal' in method or 'proven' in method.lower() or 'fuzzing' in method or 'hybrid' in method:
                 math_verified += 1
             else:
                 math_unverified += 1

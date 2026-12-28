@@ -12,7 +12,6 @@ Usage:
 from __future__ import annotations
 
 import hashlib
-import re
 import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -31,6 +30,8 @@ from verify_cbl.parsers import (
     JavaSymbolTable,
     JavaVariableInfo,
     SymbolTable,
+    find_computes,
+    read_java,
 )
 from verify_cbl.reporting import Severity, VerificationMethod
 from verify_cbl.utils.naming import cobol_to_java_name
@@ -294,23 +295,20 @@ def create_app() -> "FastAPI":
                     java_symbols._variables[var.name.lower()] = lower_info
 
             # Parse Java
-            java_code = request.java
-            for type_kw in ["double ", "float ", "Double ", "Float "]:
-                java_code = java_code.replace(type_kw, "")
-
             java_parser = JavaMathParser(
                 symbol_table=java_symbols,
                 default_type=NumericType.DECIMAL,
                 auto_declare=False,
             )
-            java_result = java_parser.parse(java_code)
-            java_expr = java_result.expression
+            reading = read_java(request.java, get_rounding_mode(request.java_rounding))
+            java_expr = java_parser.parse(reading.code).expression
 
             # Apply rounding
-            rounding_mode = get_rounding_mode(request.java_rounding)
-            if rounding_mode is not None:
+            if reading.rounding is not None:
                 from verify_cbl.ir import RoundingOp
-                java_expr = RoundingOp(operand=java_expr, scale=2, mode=rounding_mode)
+                java_expr = RoundingOp(
+                    operand=java_expr, scale=reading.scale, mode=reading.rounding
+                )
 
             # Verify
             if request.use_hybrid:
@@ -379,25 +377,20 @@ def create_app() -> "FastAPI":
             # Create LLM backend
             llm = None
             backend = request.llm_backend.lower()
+            if backend in ("openai", "anthropic") and not request.model:
+                raise HTTPException(status_code=400, detail=f"Name a model for {backend}")
 
             if backend == "ollama":
-                try:
-                    from verify_cbl.agent import OllamaLLM
-                    model_name = request.model or "deepseek-coder-v2"
-                    if not model_name.startswith("ollama/"):
-                        model_name = f"ollama/{model_name}"
-                    llm = OllamaLLM(model=model_name, temperature=0.0)
-                except ImportError:
-                    raise HTTPException(
-                        status_code=500,
-                        detail="litellm required for Ollama. Install with: pip install litellm"
-                    )
+                from verify_cbl.agent import OllamaLLM
+                model_name = request.model or "deepseek-coder-v2"
+                if not model_name.startswith("ollama/"):
+                    model_name = f"ollama/{model_name}"
+                llm = OllamaLLM(model=model_name, temperature=0.0)
 
             elif backend == "openai":
                 try:
                     from verify_cbl.agent import OpenAILLM
-                    model_name = request.model or "gpt-4-turbo-preview"
-                    llm = OpenAILLM(model=model_name, temperature=0.0)
+                    llm = OpenAILLM(model=request.model, temperature=0.0)
                 except ImportError:
                     raise HTTPException(
                         status_code=500,
@@ -407,8 +400,7 @@ def create_app() -> "FastAPI":
             elif backend == "anthropic":
                 try:
                     from verify_cbl.agent import AnthropicLLM
-                    model_name = request.model or "claude-3-5-sonnet-20241022"
-                    llm = AnthropicLLM(model=model_name, temperature=0.0)
+                    llm = AnthropicLLM(model=request.model, temperature=0.0)
                 except ImportError:
                     raise HTTPException(
                         status_code=500,
@@ -513,14 +505,7 @@ def create_app() -> "FastAPI":
                 cobol_result = cobol_scanner.scan_file(cobol_path)
 
                 # Extract COMPUTE statements
-                compute_pattern = re.compile(
-                    r"COMPUTE\s+[A-Z][A-Z0-9\-]*\s+(?:ROUNDED\s+)?=\s*[^.]+\.",
-                    re.IGNORECASE | re.MULTILINE,
-                )
-                cobol_statements: list[tuple[str, int]] = []
-                for i, line in enumerate(request.cobol_source.split("\n"), 1):
-                    for match in compute_pattern.finditer(line):
-                        cobol_statements.append((match.group().strip(), i))
+                cobol_statements = find_computes(request.cobol_source)
 
                 # Extract Java statements
                 java_extractor = JavaStatementExtractor()

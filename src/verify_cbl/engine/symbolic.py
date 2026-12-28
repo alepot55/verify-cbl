@@ -20,6 +20,7 @@ from verify_cbl.ir import (
     FunctionCall,
     IntegralConstraint,
     NonNegativeConstraint,
+    NumericType,
     PositiveConstraint,
     RangeConstraint,
     RoundingOp,
@@ -525,7 +526,7 @@ class SymbolicEngine:
     def _convert_to_type(
         self,
         z3_expr: z3.ExprRef,
-        from_type: "NumericType",
+        from_type: NumericType,
         to_strategy: TypeStrategy,
     ) -> z3.ExprRef:
         """Convert a Z3 expression to the target strategy's type if needed."""
@@ -549,7 +550,7 @@ class SymbolicEngine:
 
         return real_expr
 
-    def _to_real(self, z3_expr: z3.ExprRef, numeric_type: "NumericType") -> z3.ArithRef:
+    def _to_real(self, z3_expr: z3.ExprRef, numeric_type: NumericType) -> z3.ArithRef:
         """Convert Z3 expression to Real for comparison."""
         strategy = get_strategy(numeric_type)
         return strategy.to_real(z3_expr)

@@ -1,10 +1,10 @@
 [project]
 name = "verify-cbl"
-version = "0.1.0"
+version = "0.2.0"
 description = "Formal verification engine for COBOL to Java migration - detects penny drift using SMT solvers"
 readme = "README.md"
 authors = [
-    { name = "Alessandro", email = "ap.alessandro.potenza@gmail.com" }
+    { name = "Alessandro Potenza", email = "ap.alessandro.potenza@gmail.com" }
 ]
 requires-python = ">=3.12"
 dependencies = [
@@ -25,7 +25,8 @@ dev = [
     "mypy>=1.10.0",
 ]
 agent = [
-    "litellm>=1.30.0",
+    "openai>=1.0",
+    "anthropic>=0.30",
 ]
 reports = [
     "reportlab>=4.0.0",
@@ -36,19 +37,20 @@ api = [
     "python-multipart>=0.0.7",
 ]
 mcp = [
-    "mcp>=0.9.0",
+    "mcp>=1.26,<2",
 ]
 demo = [
     "streamlit>=1.32.0",
     "pandas>=2.0.0",
 ]
 all = [
-    "litellm>=1.30.0",
+    "openai>=1.0",
+    "anthropic>=0.30",
     "reportlab>=4.0.0",
     "fastapi>=0.109.0",
     "uvicorn[standard]>=0.27.0",
     "python-multipart>=0.0.7",
-    "mcp>=0.9.0",
+    "mcp>=1.26,<2",
     "streamlit>=1.32.0",
     "pandas>=2.0.0",
 ]

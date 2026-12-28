@@ -1,5 +1,3 @@
-version: '3.8'
-
 services:
   # API Server - main service for production
   api:
@@ -9,7 +7,7 @@ services:
       target: api
     image: verify-cbl-api:latest
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     environment:
       - PYTHONUNBUFFERED=1
       # For Ollama integration (if running locally)
@@ -56,11 +54,10 @@ services:
       dockerfile: Dockerfile
       target: api
     image: verify-cbl-api:latest
-    ports:
-      - "8000:8000"
     environment:
       - PYTHONUNBUFFERED=1
     profiles:
       - ollama
     # Use host network to access Ollama on localhost
     network_mode: host
+    command: ["serve", "--host", "127.0.0.1", "--port", "8000"]
