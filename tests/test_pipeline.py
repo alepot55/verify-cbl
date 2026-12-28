@@ -104,7 +104,6 @@ class TestVerificationContext:
         assert ctx.java_expr is None
         assert ctx.parse_error is None
         assert ctx.verification_result is None
-        assert ctx.small_drift_accepted is False
 
 
 class TestPreValidationPhase:

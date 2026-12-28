@@ -37,7 +37,7 @@ Usa queste skill quando lavori su questo progetto (invocale con `/skill-name`):
 - **Monte Carlo Fuzzing** as fallback when Z3 times out
 - **LLM-powered translation** with self-correcting verification feedback
 
-**Key Achievement:** 100% accuracy on 42 benchmark cases with hybrid verification approach. Comprehensive test suite with 399+ tests covering all core modules. Full-file translation with Z3-verified COMPUTE, IF-ELSE, PERFORM VARYING, and MOVE statements.
+**What it does not do:** measure how often a language model translates correctly. The 42 benchmark pairs are written by hand, and part of the answers rest on random inputs, not on a proof. The limits are in `README.md`: a change of behaviour changes that list too.
 
 ## Quick Commands
 
@@ -144,7 +144,7 @@ verify-cbl/
 │   │   └── naming.py            # COBOL→Java name conversion
 │   ├── reporting/               # Output & results
 │   └── compare/                 # COBOL vs Java comparison
-├── tests/                       # Test suite (399+ tests)
+├── tests/                       # Test suite 
 │   ├── conftest.py              # Shared fixtures (engines, symbols)
 │   ├── test_parser.py           # COBOL parser tests
 │   ├── test_java_parser.py      # Java parser tests
@@ -293,7 +293,7 @@ COMPUTE PAYMENT = FUNCTION PRESENT-VALUE(INTEREST VALUE-AMOUNT(ALL)).
 
 - **MigrationAgent:** Self-correcting LLM translator with multi-level validation
   - Default `max_attempts=5` for enterprise-grade reliability
-  - Automatic chained calculation detection with drift tolerance
+  - A difference of one cent is a failure, whatever the names of the variables
 
   **Architecture (6 phases):**
   1. **PRE-VALIDATION**: Check inputs (COBOL statement, variables)
@@ -313,12 +313,7 @@ COMPUTE PAYMENT = FUNCTION PRESENT-VALUE(INTEREST VALUE-AMOUNT(ALL)).
   - `MISSING_SETSCALE` - No setScale() call
   - `MISSING_OPERAND` - LLM omitted a variable from expression
   - `WRONG_VARIABLE` - LLM used variable not in COBOL or created intermediates
-  - `CHAINED_CALCULATION` - Chained rounding with intermediate variables (drift < 0.05 accepted)
-
-  **Chained Calculation Handling:**
-  - Detects intermediate variables (WS-STEP-*, WS-TEMP-*, WS-RESULT-*, etc.)
-  - Accepts small drifts (< 0.05) for chained calculations where Z3 finds theoretical edge cases
-  - Returns warnings about drift tolerance when accepting
+  - `CHAINED_CALCULATION` - Chained rounding with intermediate variables (only shapes the advice to the model)
 
   **LLM Prompting Strategy:**
   - Explicit variable name mappings (COBOL → Java)
@@ -342,8 +337,8 @@ COMPUTE PAYMENT = FUNCTION PRESENT-VALUE(INTEREST VALUE-AMOUNT(ALL)).
   - `BaseLLM` - Abstract base with shared SYSTEM_PROMPT
   - `MockLLM` - Testing without API costs
   - `OllamaLLM` - Local models (DeepSeek, Qwen, CodeLlama)
-  - `OpenAILLM` - GPT-4, GPT-3.5
-  - `AnthropicLLM` - Claude 3.5 Sonnet, Claude 3 Opus
+  - `OpenAILLM` - the model has to be named
+  - `AnthropicLLM` - the model has to be named
 
 ### Utilities (`verify_cbl.utils`)
 
@@ -446,9 +441,13 @@ config = MigrationConfig.from_env()  # Uses VERIFY_CBL_* prefix
 # Custom configuration
 config = MigrationConfig(
     engine=EngineConfig(z3_timeout_ms=5000, fuzzing_iterations=200_000),
-    agent=AgentConfig(max_attempts=10, chained_drift_tolerance=Decimal("0.03")),
+    agent=AgentConfig(max_attempts=10),
 )
 ```
+
+### Reading the two languages
+
+`parsers/java_reader.py` (`read_java`) is the one way a line of Java gets in: every command, the API and the MCP server use it. It takes the last rounding of the line and raises `JavaParseError` on what the engine cannot follow, such as a rounding in the middle. `parsers/statement_finder.py` (`find_computes`) finds the `COMPUTE` statements of a file. An unread line must end in an error, never in an answer.
 
 ### BigDecimal Simplifier (`verify_cbl.parsers.bigdecimal_simplifier`)
 
@@ -486,10 +485,10 @@ print(f"Math verified: {result.statements_verified}/{result.statements_total}")
 ```
 
 **Template-Based Verification:**
-Deterministically correct Java code for COBOL intrinsic functions (no LLM needed):
+Java for COBOL intrinsic functions, without a model and without a check:
 
 ```python
-# COBOL intrinsic functions bypass LLM with pre-verified templates:
+# COBOL intrinsic functions take a fixed template:
 # FUNCTION NUMVAL(X) → new BigDecimal(x.trim())
 # FUNCTION ABS(X) → x.abs()
 # FUNCTION INTEGER(X) → x.setScale(0, RoundingMode.DOWN)
@@ -497,7 +496,7 @@ Deterministically correct Java code for COBOL intrinsic functions (no LLM needed
 # FUNCTION PRESENT-VALUE(R, V...) → complex NPV formula
 
 # Template handlers are registered and matched by pattern:
-result.verification_method = 'template'  # No Z3 needed, deterministic
+result.verification_method = 'template'  # Not checked: counted as a line to review
 ```
 
 **Nested IF-ELSE-IF Support:**
@@ -793,7 +792,7 @@ typer>=0.12.0          # CLI
 rich>=13.0.0           # Terminal output
 
 # Optional
-litellm>=1.30.0        # LLM integration
+openai, anthropic      # The two hosted models
 fastapi>=0.109.0       # REST API
 streamlit>=1.32.0      # Web demo
 ```

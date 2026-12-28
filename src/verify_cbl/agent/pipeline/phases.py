@@ -174,7 +174,7 @@ class PromptBuildingPhase(BasePhase):
     Uses targeted prompts on retries based on error diagnosis.
     """
 
-    def __init__(self, prompt_builder: "PromptBuilder | None" = None) -> None:
+    def __init__(self, prompt_builder: object | None = None) -> None:
         """Initialize the phase.
 
         Args:

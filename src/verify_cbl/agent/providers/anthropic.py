@@ -21,14 +21,14 @@ class AnthropicLLM(BaseLLM):
 
     def __init__(
         self,
-        model: str = "claude-3-5-sonnet-20241022",
+        model: str,
         api_key: str | None = None,
         temperature: float = 0.0,
     ) -> None:
         """Initialize Anthropic LLM.
 
         Args:
-            model: Model name (claude-3-5-sonnet-20241022, claude-3-opus-20240229)
+            model: Model name, one that accepts temperature and max_tokens
             api_key: Anthropic API key. If None, uses ANTHROPIC_API_KEY env var.
             temperature: Sampling temperature (0.0 for deterministic)
         """

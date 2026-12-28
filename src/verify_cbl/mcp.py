@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import re
 import sys
 import tempfile
 from decimal import Decimal
@@ -51,6 +50,8 @@ from verify_cbl.parsers import (
     JavaSymbolTable,
     JavaVariableInfo,
     SymbolTable,
+    find_computes,
+    read_java,
 )
 from verify_cbl.utils.naming import cobol_to_java_name
 
@@ -130,28 +131,22 @@ async def verify_cobol_java(
                 java_symbols._variables[var.name.lower()] = lower_info
 
         # Parse Java
-        java_code = java_expression
-        for type_kw in ["double ", "float ", "Double ", "Float "]:
-            java_code = java_code.replace(type_kw, "")
-
         java_parser = JavaMathParser(
             symbol_table=java_symbols,
             default_type=NumericType.DECIMAL,
             auto_declare=False,
         )
-        java_result = java_parser.parse(java_code)
-        java_expr = java_result.expression
-
-        # Apply rounding
+        # Rounding to assume when the line itself does not round
         rounding_modes = {
             "none": None,
             "down": RoundingMode.DOWN,
             "half_up": RoundingMode.HALF_UP,
         }
-        rounding_mode = rounding_modes.get(java_rounding.lower())
-        if rounding_mode is not None:
+        reading = read_java(java_expression, rounding_modes.get(java_rounding.lower()))
+        java_expr = java_parser.parse(reading.code).expression
+        if reading.rounding is not None:
             from verify_cbl.ir import RoundingOp
-            java_expr = RoundingOp(operand=java_expr, scale=2, mode=rounding_mode)
+            java_expr = RoundingOp(operand=java_expr, scale=reading.scale, mode=reading.rounding)
 
         # Verify
         config = HybridConfig(z3_timeout_ms=2000, fuzzing_iterations=100_000)
@@ -263,17 +258,9 @@ async def analyze_cobol_file(cobol_source: str) -> dict[str, Any]:
                 })
 
             # Extract COMPUTE statements
-            compute_pattern = re.compile(
-                r"COMPUTE\s+[A-Z][A-Z0-9\-]*\s+(?:ROUNDED\s+)?=\s*[^.]+\.",
-                re.IGNORECASE | re.MULTILINE,
-            )
-            statements = []
-            for i, line in enumerate(cobol_source.split("\n"), 1):
-                for match in compute_pattern.finditer(line):
-                    statements.append({
-                        "statement": match.group().strip(),
-                        "line": i,
-                    })
+            statements = [
+                {"statement": text, "line": line} for text, line in find_computes(cobol_source)
+            ]
 
             return {
                 "success": True,

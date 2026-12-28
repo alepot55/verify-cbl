@@ -23,14 +23,18 @@ Usage:
 from __future__ import annotations
 
 import re
+from decimal import Decimal
 from pathlib import Path
 
 from verify_cbl.agent import MigrationAgent, MockLLM
 from verify_cbl.engine import FuzzingEngine
+from verify_cbl.ir import NumericType, RoundingOp
 from verify_cbl.parsers import (
     CobolComputeParser,
     JavaMathParser,
     JavaSymbolTable,
+    JavaVariableInfo,
+    read_java,
     SymbolTable,
     StatementType,
     CobolStatement,
@@ -55,6 +59,13 @@ from verify_cbl.translator.context import (
     TranslationContext,
 )
 from verify_cbl.translator.code_generator import JavaCodeGenerator
+
+
+BODY_VERBS = (
+    "COMPUTE|ADD|SUBTRACT|MULTIPLY|DIVIDE|MOVE|DISPLAY|ACCEPT|CALL|EVALUATE|IF|INITIALIZE"
+    "|INSPECT|PERFORM|READ|REWRITE|SET|STRING|UNSTRING|WRITE"
+)
+"""The verbs that can start a statement inside a loop."""
 
 
 class FileTranslator:
@@ -346,13 +357,13 @@ Java statement:"""
         emit(ProgressPhase.COMPLETE,
              f"Translation complete! {result.statements_verified}/{result.statements_total} verified",
              current=result.statements_total, total=result.statements_total,
-             detail=f"Z3: {result.statements_verified}, LLM: {result.statements_llm}")
+             detail=f"Verified: {result.statements_verified}, LLM: {result.statements_llm}")
 
         if self.verbose:
             print(f"\n{'='*60}")
             print(f"Translation complete!")
             print(f"  Statements total:    {result.statements_total}")
-            print(f"  Verified (Z3):       {result.statements_verified}")
+            print(f"  Verified:            {result.statements_verified}")
             print(f"  LLM translated:      {result.statements_llm}")
             print(f"  Confidence level:    {audit.confidence_level}")
             print(f"  Output: {output_path}")
@@ -419,6 +430,14 @@ Java statement:"""
 
         return "\n".join(java_lines)
 
+    @staticmethod
+    def _assign_to_target(java: str, stmt: CobolStatement, ctx: TranslationContext) -> str:
+        """Give the value to the field of the COBOL target, not to a new local variable."""
+        if not stmt.target_variable:
+            return java
+        field = f"this.{ctx.name_mapper.to_java(stmt.target_variable)}"
+        return re.sub(r"\A\s*BigDecimal\s+\w+\s*=", f"{field} =", java)
+
     def _translate_math_statement(
         self,
         stmt: CobolStatement,
@@ -437,20 +456,20 @@ Java statement:"""
             # Check for COBOL intrinsic functions that need special handling
             special_java = self._handle_cobol_function(cobol_stmt, ctx, stmt)
             if special_java is not None:
-                # Function was handled directly - no LLM needed
-                result.statements_verified += 1
+                # Written from a template: nothing compared it with the COBOL
+                result.verification_failures.append(
+                    f"Line {stmt.line_number}: {stmt.text} - written from a template, not checked"
+                )
                 java_code = self._apply_context_to_java(special_java, ctx)
                 block = TranslatedBlock(
                     java_code=java_code,
                     original_cobol=stmt.text,
                     verification_method="template",
-                    verification_level=VerificationLevel.PROVEN,
-                    was_verified=True,
-                    verification_passed=True,
+                    verification_level=VerificationLevel.UNVERIFIED,
                     line_number=stmt.line_number,
                 )
                 result.blocks.append(block)
-                return f"// VERIFIED: {stmt.text}\n{java_code}"
+                return f"// FROM A TEMPLATE, not checked: {stmt.text}\n{java_code}"
 
             # Build variable definitions string for the agent
             vars_str = ",".join(
@@ -498,7 +517,7 @@ Java statement:"""
                 )
                 result.statements_llm += 1
 
-                fallback = self._translate_math_llm(stmt, ctx)
+                fallback = self._assign_to_target(self._translate_math_llm(stmt, ctx), stmt, ctx)
 
                 # P0.2: Re-verify LLM output with fuzzing
                 fuzzing_passed = self._verify_with_fuzzing(stmt, fallback, ctx, result)
@@ -802,23 +821,29 @@ Java statement:"""
 
             # Parse COBOL expression
             cobol_parser = CobolComputeParser(cobol_symbols, auto_declare=True)
-            cobol_result = cobol_parser.parse(stmt.text)
+            cobol_result = cobol_parser.parse(self._normalize_to_compute(stmt))
             cobol_expr = cobol_result.expression
 
             # Build shared inputs - all_variables() already returns Variable objects
             shared_inputs = cobol_symbols.all_variables()
 
             # Parse Java expression
-            # Strip the "this." prefix for parsing
-            clean_java = java_code.replace("this.", "")
-            # Extract just the assignment expression (e.g., "result = a.multiply(b);")
             java_symbols = JavaSymbolTable()
-            for var in ctx.scan_result.variables:
-                java_name = ctx.name_mapper.to_java(var.name)
-                java_symbols.define(java_name)
+            for name in (var.name for var in shared_inputs):
+                java_symbols._variables[ctx.name_mapper.to_java(name)] = JavaVariableInfo(
+                    name=name,
+                    type_=NumericType.DECIMAL,
+                    min_value=Decimal("0.01"),
+                    max_value=Decimal("100.00"),
+                )
 
-            java_parser = JavaMathParser(java_symbols, auto_declare=True)
-            java_expr = java_parser.parse(clean_java)
+            java_parser = JavaMathParser(java_symbols, auto_declare=False)
+            reading = read_java(java_code, rounding=None)
+            java_expr = java_parser.parse(reading.code).expression
+            if reading.rounding is not None:
+                java_expr = RoundingOp(
+                    operand=java_expr, scale=reading.scale, mode=reading.rounding
+                )
 
             # Run fuzzing verification
             fuzzing_result = self.fuzzing_engine.verify_equivalence(
@@ -896,8 +921,7 @@ Java statement:"""
 
             # Translate with Z3 verification
             java_code = self._translate_math_statement(compute_stmt, ctx, result)
-            # Remove comment prefix
-            java_code = re.sub(r"^//.*\n", "", java_code)
+            java_code = self._embed(java_code, "    ").lstrip()
 
             if condition:
                 # IF or ELSE IF branch
@@ -1087,7 +1111,8 @@ Java statement:"""
 
         # Extract loop parameters: PERFORM VARYING <counter> FROM <start> BY <step> UNTIL <condition>
         loop_match = re.match(
-            r"PERFORM\s+VARYING\s+(\S+)\s+FROM\s+(\S+)\s+BY\s+(\S+)\s+UNTIL\s+(.+?)(?:COMPUTE|ADD|SUBTRACT|MULTIPLY|DIVIDE)",
+            r"PERFORM\s+VARYING\s+(\S+)\s+FROM\s+(\S+)\s+BY\s+(\S+)\s+UNTIL\s+(.+?)\s+(?="
+            rf"(?:{BODY_VERBS})(?![\w-]))",
             text,
             re.IGNORECASE | re.DOTALL
         )
@@ -1108,14 +1133,14 @@ Java statement:"""
 
         # Parse the UNTIL condition (e.g., "WS-COUNTER > WS-LIMIT")
         # Convert ">" to "<=" for the for-loop condition
-        cond_match = re.match(r"(\S+)\s*>\s*(\S+)", until_condition, re.IGNORECASE)
+        cond_match = re.fullmatch(r"(\S+)\s*>\s*([^\s=]\S*)", until_condition)
         if cond_match:
             limit_var = cond_match.group(2).strip()
             limit_java = self._translate_value(limit_var, ctx)
             loop_condition = f"this.{counter_java}.compareTo({limit_java}) <= 0"
         else:
             # Try other condition patterns
-            cond_match = re.match(r"(\S+)\s*>=\s*(\S+)", until_condition, re.IGNORECASE)
+            cond_match = re.fullmatch(r"(\S+)\s*>=\s*(\S+)", until_condition)
             if cond_match:
                 limit_var = cond_match.group(2).strip()
                 limit_java = self._translate_value(limit_var, ctx)
@@ -1130,8 +1155,7 @@ Java statement:"""
             return self._translate_generic_llm([stmt], ctx, result)
 
         # Find where the loop body starts (after UNTIL condition)
-        body_start = loop_match.end() - 7  # -7 for "COMPUTE" etc that was captured
-        loop_body = text[body_start:end_perform_pos].strip()
+        loop_body = text[loop_match.end():end_perform_pos].strip()
 
         # Parse individual statements in the loop body
         body_statements = self._parse_loop_body(loop_body)
@@ -1149,13 +1173,16 @@ Java statement:"""
             if body_stmt.is_verified_math:
                 # COMPUTE, ADD, SUBTRACT, etc.
                 body_java = self._translate_math_statement(body_stmt, ctx, result)
-                # Remove the "// VERIFIED:" comment for embedding in loop
-                body_java = re.sub(r"^//.*\n", "", body_java)
-                translated_body_lines.append(f"        {body_java}")
+                translated_body_lines.append(self._embed(body_java, "        "))
+            elif body_stmt.type == StatementType.MOVE:
+                body_java = self._translate_move(body_stmt, ctx, result)
+                translated_body_lines.append(self._embed(body_java, "        "))
             else:
-                # Other statements (MOVE, etc.)
                 result.statements_llm += 1
-                translated_body_lines.append(f"        // {body_stmt_text}")
+                result.verification_failures.append(
+                    f"Line {stmt.line_number}: {body_stmt_text} - not translated inside the loop"
+                )
+                translated_body_lines.append(f"        // TODO, not translated: {body_stmt_text}")
 
         translated_body = "\n".join(translated_body_lines)
 
@@ -1166,6 +1193,12 @@ for (this.{counter_java} = {start_java}; {loop_condition}; this.{counter_java} =
 {translated_body}
 }}"""
         return java_code
+
+    @staticmethod
+    def _embed(java: str, indent: str) -> str:
+        """Indent a translated statement. Only a warning keeps its comment."""
+        java = re.sub(r"^// (?:VERIFIED|FUZZING VERIFIED):.*\n", "", java)
+        return "\n".join(indent + line for line in java.splitlines())
 
     def _parse_loop_body(self, body: str) -> list[str]:
         """Parse the body of a PERFORM loop into individual statements.
@@ -1178,24 +1211,11 @@ for (this.{counter_java} = {start_java}; {loop_condition}; this.{counter_java} =
         """
         statements = []
 
-        # Split by keywords that start new statements
-        keywords = ["COMPUTE", "ADD", "SUBTRACT", "MULTIPLY", "DIVIDE", "MOVE"]
-
-        body_upper = body.upper()
-        positions = []
-
-        for kw in keywords:
-            idx = 0
-            while True:
-                pos = body_upper.find(kw, idx)
-                if pos < 0:
-                    break
-                # Make sure it's a word boundary
-                if pos == 0 or not body_upper[pos-1].isalpha():
-                    positions.append(pos)
-                idx = pos + 1
-
-        positions.sort()
+        # Split at the verbs that start a statement, not at a name such as WS-ADD
+        positions = [
+            match.start()
+            for match in re.finditer(rf"(?<![\w-])(?:{BODY_VERBS})(?![\w-])", body, re.IGNORECASE)
+        ]
 
         if not positions:
             return [body] if body.strip() else []
@@ -1221,22 +1241,16 @@ for (this.{counter_java} = {start_java}; {loop_condition}; this.{counter_java} =
         """
         value = value.strip()
 
-        # Check if it's a variable
-        java_name = ctx.name_mapper.to_java(value)
-        if java_name != value.lower().replace("-", ""):
-            # It was found in the mapper
-            return f"this.{java_name}"
-
-        # Check if it looks like a COBOL variable (starts with letter, has hyphens)
-        if re.match(r"^[A-Z][A-Z0-9\-]*$", value, re.IGNORECASE) and "-" in value:
-            java_name = ctx.name_mapper.to_java(value)
-            return f"this.{java_name}"
-
-        # Otherwise, treat as a literal
-        if "." in value:
-            return f'new BigDecimal("{value}")'
-        else:
-            return f'new BigDecimal("{value}")'
+        upper = value.upper()
+        if upper in ("ZERO", "ZEROS", "ZEROES"):
+            return "BigDecimal.ZERO"
+        if upper in ("SPACE", "SPACES"):
+            return '""'
+        if value[0] in "\"'":
+            return '"' + value[1:-1] + '"'
+        if re.fullmatch(r"[A-Z][\w-]*", value, re.IGNORECASE):
+            return f"this.{ctx.name_mapper.to_java(value)}"
+        return f'new BigDecimal("{value}")'
 
     def _translate_condition(self, condition: str, ctx: TranslationContext) -> str:
         """Translate a COBOL condition to Java.

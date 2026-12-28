@@ -21,14 +21,14 @@ class OpenAILLM(BaseLLM):
 
     def __init__(
         self,
-        model: str = "gpt-4-turbo-preview",
+        model: str,
         api_key: str | None = None,
         temperature: float = 0.0,
     ) -> None:
         """Initialize OpenAI LLM.
 
         Args:
-            model: Model name (gpt-4, gpt-4-turbo-preview, gpt-3.5-turbo)
+            model: Model name, one that accepts temperature and max_tokens
             api_key: OpenAI API key. If None, uses OPENAI_API_KEY env var.
             temperature: Sampling temperature (0.0 for deterministic)
         """

@@ -5,7 +5,6 @@ Tests configuration loading, validation, and serialization.
 
 import os
 import tempfile
-from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -67,29 +66,21 @@ class TestAgentConfig:
         """Test default configuration values."""
         config = AgentConfig()
         assert config.max_attempts == 5
-        assert config.chained_drift_tolerance == Decimal("0.05")
         assert len(config.intermediate_var_patterns) > 0
 
     def test_custom_values(self) -> None:
         """Test custom configuration values."""
         config = AgentConfig(
             max_attempts=10,
-            chained_drift_tolerance=Decimal("0.1"),
             intermediate_var_patterns=[r"WS-CUSTOM-\d+"],
         )
         assert config.max_attempts == 10
-        assert config.chained_drift_tolerance == Decimal("0.1")
         assert config.intermediate_var_patterns == [r"WS-CUSTOM-\d+"]
 
     def test_zero_attempts_raises(self) -> None:
         """Test that zero attempts raises error."""
         with pytest.raises(ConfigError, match="max_attempts"):
             AgentConfig(max_attempts=0)
-
-    def test_negative_drift_tolerance_raises(self) -> None:
-        """Test that negative drift tolerance raises error."""
-        with pytest.raises(ConfigError, match="chained_drift_tolerance"):
-            AgentConfig(chained_drift_tolerance=Decimal("-0.01"))
 
     def test_default_patterns_include_common(self) -> None:
         """Test that default patterns include common intermediate variable names."""
@@ -168,7 +159,6 @@ engine:
   fuzzing_iterations: 50000
 agent:
   max_attempts: 7
-  chained_drift_tolerance: 0.03
 translator:
   max_math_attempts: 4
 """
@@ -180,7 +170,6 @@ translator:
             assert config.engine.z3_timeout_ms == 3000
             assert config.engine.fuzzing_iterations == 50000
             assert config.agent.max_attempts == 7
-            assert config.agent.chained_drift_tolerance == Decimal("0.03")
             assert config.translator.max_math_attempts == 4
 
             os.unlink(f.name)
@@ -278,16 +267,14 @@ class TestMigrationConfigEnv:
         try:
             os.environ["VERIFY_CBL_Z3_TIMEOUT_MS"] = "5000"
             os.environ["VERIFY_CBL_MAX_ATTEMPTS"] = "8"
-            os.environ["VERIFY_CBL_CHAINED_DRIFT_TOLERANCE"] = "0.02"
 
             config = MigrationConfig.from_env()
 
             assert config.engine.z3_timeout_ms == 5000
             assert config.agent.max_attempts == 8
-            assert config.agent.chained_drift_tolerance == Decimal("0.02")
         finally:
             # Clean up
-            for key in ["Z3_TIMEOUT_MS", "MAX_ATTEMPTS", "CHAINED_DRIFT_TOLERANCE"]:
+            for key in ["Z3_TIMEOUT_MS", "MAX_ATTEMPTS"]:
                 if f"VERIFY_CBL_{key}" in os.environ:
                     del os.environ[f"VERIFY_CBL_{key}"]
 

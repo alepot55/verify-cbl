@@ -27,6 +27,7 @@ from verify_cbl.agent.state import AgentState
 from verify_cbl.engine import HybridEngine
 from verify_cbl.ir import NumericType, RangeConstraint, RoundingMode, RoundingOp, Variable
 from verify_cbl.parsers import (
+    unread_rounding,
     BigDecimalSimplifier,
     CobolComputeParser,
     JavaMathParser,
@@ -290,33 +291,7 @@ class MigrationAgent:
             # =================================================================
             # SUCCESS CHECK
             # =================================================================
-            # Check for chained calculation with acceptable drift
-            is_chained, chained_vars = self._is_chained_calculation(cobol_statement)
-            small_drift_accepted = False
-            drift_warning = None
-
-            if (verification_result and not verification_result.is_equivalent
-                    and verification_result.counter_example and is_chained):
-                # For chained calculations, accept small drifts (< 0.05)
-                # Z3 finds theoretical edge cases that don't occur in practice
-                drift = abs(verification_result.counter_example.difference)
-                if drift < Decimal("0.05"):
-                    small_drift_accepted = True
-                    drift_warning = (
-                        f"CHAINED CALCULATION: Small drift ({drift}) accepted. "
-                        f"Intermediate variables {', '.join(chained_vars[:3])} were already rounded. "
-                        f"Z3 tests theoretical precision that doesn't occur in practice."
-                    )
-                    self._notify(
-                        "chained_drift_accepted",
-                        {
-                            "drift": str(drift),
-                            "variables": chained_vars,
-                            "attempt": attempt_num,
-                        },
-                    )
-
-            if verification_result and (verification_result.is_equivalent or small_drift_accepted):
+            if verification_result and verification_result.is_equivalent:
                 # SUCCESS! Check for potential overflow
                 overflow_warning = None
                 try:
@@ -357,19 +332,9 @@ class MigrationAgent:
                         "attempt": attempt_num,
                         "code": java_code,
                         "method": verification_result.method.value,
-                        "drift_accepted": small_drift_accepted,
                     },
                 )
                 attempts.append(attempt)
-
-                # Combine warnings
-                combined_warning = None
-                if drift_warning and overflow_warning:
-                    combined_warning = f"{drift_warning}\n{overflow_warning}"
-                elif drift_warning:
-                    combined_warning = drift_warning
-                elif overflow_warning:
-                    combined_warning = overflow_warning
 
                 return TranslationResult(
                     success=True,
@@ -377,7 +342,7 @@ class MigrationAgent:
                     attempts=attempts,
                     total_attempts=attempt_num,
                     final_method=verification_result.method,
-                    overflow_warning=combined_warning,
+                    overflow_warning=overflow_warning,
                 )
 
             # =================================================================
@@ -485,8 +450,8 @@ class MigrationAgent:
         """Detect if the COBOL expression uses intermediate/chained calculation variables.
 
         Chained calculations use intermediate variables (like WS-STEP-1, WS-TEMP-*, etc.)
-        that have already been rounded. Z3 can find theoretical edge cases with
-        unrealistic precision for these intermediates.
+        that have already been rounded. It only shapes the advice given to the model: a
+        difference in such a line is a difference.
 
         Returns:
             Tuple of (is_chained, list of intermediate variable names found)
@@ -1110,6 +1075,18 @@ CRITICAL:
                 ],
             )
 
+        # A rounding or a division that the check cannot follow
+        if reason := unread_rounding(java_code):
+            return ValidationResult(
+                is_valid=False,
+                error_category=ErrorCategory.SYNTAX_ERROR,
+                error_message=reason,
+                suggestions=[
+                    "Give every divide 20 decimals: .divide(x, 20, RoundingMode.HALF_UP)",
+                    "Call setScale once, at the end",
+                ],
+            )
+
         # Check for correct RoundingMode in FINAL setScale() only
         # Note: HALF_UP inside divide() for intermediate precision is OK
         # Only the final setScale() rounding mode matters for COBOL equivalence
@@ -1352,7 +1329,7 @@ These variables were ALREADY ROUNDED in previous computations.
 1. Use HIGH intermediate precision: .divide(x, 20, RoundingMode.HALF_UP)
 2. Apply final rounding: .setScale({scale}, {rounding_mode})
 3. Match operator order EXACTLY with COBOL
-4. Small drift (< 0.05) may be acceptable due to chained rounding.""",
+4. Round once, at the end: a difference of one cent is still a difference.""",
         }.get(error_category, "")
 
         return f"""YOUR CODE FAILED. FIX IT.

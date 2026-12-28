@@ -30,6 +30,7 @@ from verify_cbl.parsers.cobol import (
     SymbolTable,
 )
 from verify_cbl.parsers.java import JavaMathParser, JavaSymbolTable
+from verify_cbl.parsers.java_reader import read_java
 from verify_cbl.scanners.data_division import CobolVariable, ScanResult
 from verify_cbl.scanners.java_extractor import (
     JavaArithmeticStatement,
@@ -135,7 +136,7 @@ class StatementMatcher:
 
     # COBOL COMPUTE pattern
     COMPUTE_PATTERN = re.compile(
-        r"COMPUTE\s+([A-Z][A-Z0-9\-]*)\s+(ROUNDED\s+)?=\s*(.+?)\s*\.",
+        r"COMPUTE\s+([A-Z][A-Z0-9\-]*)\s+(ROUNDED\s+)?=\s*(.+?)\s*\.(?:\s|$)",
         re.IGNORECASE,
     )
 
@@ -290,29 +291,23 @@ class StatementMatcher:
             java_symbols = self._build_java_symbols(shared_inputs)
 
             # Parse Java expression
-            java_code = self._normalize_java_expression(pair.java_statement)
+            reading = read_java(
+                pair.java_statement.expression,
+                RoundingMode.__members__.get(
+                    pair.java_statement.rounding_mode or "", self.java_rounding
+                ),
+            )
             java_parser = JavaMathParser(
                 symbol_table=java_symbols,
                 default_type=NumericType.DECIMAL,
                 auto_declare=True,
             )
-            java_result = java_parser.parse(java_code)
-            java_expr = java_result.expression
-
-            # Apply rounding based on Java code analysis
-            rounding_mode = self._detect_java_rounding(pair.java_statement)
-            if rounding_mode:
+            java_expr = java_parser.parse(reading.code).expression
+            if reading.rounding is not None:
                 java_expr = RoundingOp(
                     operand=java_expr,
-                    scale=2,
-                    mode=rounding_mode,
-                )
-            elif self.java_rounding:
-                # Default to truncation if no explicit rounding
-                java_expr = RoundingOp(
-                    operand=java_expr,
-                    scale=2,
-                    mode=self.java_rounding,
+                    scale=reading.scale,
+                    mode=reading.rounding,
                 )
 
             # Verify equivalence
@@ -478,71 +473,3 @@ class StatementMatcher:
             java_symbols._variables[var.name.lower()] = java_symbols._variables[var.name]
 
         return java_symbols
-
-    def _normalize_java_expression(
-        self, java_stmt: JavaArithmeticStatement
-    ) -> str:
-        """Normalize Java expression for parsing.
-
-        Converts BigDecimal method calls to infix notation where possible.
-        """
-        expr = java_stmt.expression
-
-        # Remove 'this.' prefix
-        expr = re.sub(r"this\.", "", expr)
-
-        # Convert BigDecimal methods to infix notation
-        # grossPay.multiply(taxRate) -> grossPay * taxRate
-        expr = re.sub(
-            r"(\w+)\s*\.\s*multiply\s*\(\s*(\w+)\s*\)",
-            r"\1 * \2",
-            expr,
-            flags=re.IGNORECASE,
-        )
-        expr = re.sub(
-            r"(\w+)\s*\.\s*divide\s*\(\s*(\w+)\s*\)",
-            r"\1 / \2",
-            expr,
-            flags=re.IGNORECASE,
-        )
-        expr = re.sub(
-            r"(\w+)\s*\.\s*add\s*\(\s*(\w+)\s*\)",
-            r"\1 + \2",
-            expr,
-            flags=re.IGNORECASE,
-        )
-        expr = re.sub(
-            r"(\w+)\s*\.\s*subtract\s*\(\s*(\w+)\s*\)",
-            r"\1 - \2",
-            expr,
-            flags=re.IGNORECASE,
-        )
-
-        # Remove setScale calls (rounding handled separately)
-        expr = re.sub(
-            r"\s*\.\s*setScale\s*\([^)]+\)",
-            "",
-            expr,
-            flags=re.IGNORECASE,
-        )
-
-        return expr.strip()
-
-    def _detect_java_rounding(
-        self, java_stmt: JavaArithmeticStatement
-    ) -> RoundingMode | None:
-        """Detect rounding mode from Java statement."""
-        if java_stmt.rounding_mode:
-            mode_map = {
-                "HALF_UP": RoundingMode.HALF_UP,
-                "DOWN": RoundingMode.DOWN,
-                "FLOOR": RoundingMode.FLOOR,
-                "CEILING": RoundingMode.CEILING,
-                "CEIL": RoundingMode.CEILING,
-                "HALF_DOWN": RoundingMode.DOWN,  # Treat as DOWN
-                "HALF_EVEN": RoundingMode.HALF_EVEN,
-                "UP": RoundingMode.UP,
-            }
-            return mode_map.get(java_stmt.rounding_mode.upper())
-
-        return None
