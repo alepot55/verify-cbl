@@ -495,7 +495,7 @@ Error: {error_feedback}
 RULES:
 1. Use EXACTLY these variable names (copy-paste, NO typos!)
 2. FINAL setScale MUST use: .setScale({scale}, {rounding_mode})
-3. For division: a.divide(b, 20, RoundingMode.HALF_UP) then .setScale({scale}, {rounding_mode})
+3. For division: a.divide(b, 40, RoundingMode.DOWN) then .setScale({scale}, {rounding_mode})
 4. For literals: new BigDecimal("1") or new BigDecimal("12")
 
 Output ONLY the Java statement:"""
@@ -519,7 +519,7 @@ PATTERNS:
 • Add: a.add(b)
 • Subtract: a.subtract(b)
 • Multiply: a.multiply(b)
-• Divide: a.divide(b, 20, RoundingMode.HALF_UP)  ← intermediate precision
+• Divide: a.divide(b, 40, RoundingMode.DOWN)  ← intermediate precision
 • Exponent: base.pow(exp.intValue())  ← for COBOL ** operator
 • Literal: new BigDecimal("12") or BigDecimal.ONE for 1
 • FINAL: .setScale({scale}, {rounding_mode})  ← {"rounds" if has_rounded else "TRUNCATES"}
@@ -527,7 +527,7 @@ PATTERNS:
 EXAMPLES FOR {"ROUNDED" if has_rounded else "NON-ROUNDED (TRUNCATION)"}:
 • Division {"WITH" if has_rounded else "WITHOUT"} ROUNDED:
   COMPUTE X {"ROUNDED " if has_rounded else ""}= A / B.
-  → BigDecimal x = a.divide(b, 20, RoundingMode.HALF_UP).setScale({scale}, {rounding_mode});
+  → BigDecimal x = a.divide(b, 40, RoundingMode.DOWN).setScale({scale}, {rounding_mode});
 
 • Multiply {"WITH" if has_rounded else "WITHOUT"} ROUNDED:
   COMPUTE X {"ROUNDED " if has_rounded else ""}= A * B.
@@ -710,7 +710,7 @@ CRITICAL:
             )
 
         # Check for correct RoundingMode in FINAL setScale() only
-        # Note: HALF_UP inside divide() for intermediate precision is OK
+        # Note: a divide() in the middle has a mode of its own
         # Only the final setScale() rounding mode matters for COBOL equivalence
         has_rounded = "ROUNDED" in cobol_statement.upper()
         expected_mode = "HALF_UP" if has_rounded else "DOWN"
@@ -890,14 +890,14 @@ COBOL statement {'HAS ROUNDED' if has_rounded else 'does NOT have ROUNDED'} keyw
 YOU MUST CHANGE THE FINAL setScale TO:
 .setScale({scale}, {rounding_mode})
 
-{'Example: amount.divide(count, 20, RoundingMode.HALF_UP).setScale(' + str(scale) + ', RoundingMode.HALF_UP);' if has_rounded else 'Example: amount.divide(count, 20, RoundingMode.HALF_UP).setScale(' + str(scale) + ', RoundingMode.DOWN);'}
+{'Example: amount.divide(count, 40, RoundingMode.DOWN).setScale(' + str(scale) + ', RoundingMode.HALF_UP);' if has_rounded else 'Example: amount.divide(count, 40, RoundingMode.DOWN).setScale(' + str(scale) + ', RoundingMode.DOWN);'}
 
-NOTE: Intermediate .divide() can use HALF_UP for precision, but FINAL .setScale() MUST use {rounding_mode}!""",
+NOTE: COBOL cuts a division in the middle, so .divide() takes 40 decimals and DOWN. The FINAL .setScale() MUST use {rounding_mode}!""",
 
             ErrorCategory.DOUBLE_USED: f"""
 FIX: You used double/float which loses precision!
 Replace: double x = a / b;
-With: BigDecimal x = a.divide(b, 20, RoundingMode.HALF_UP).setScale({scale}, {rounding_mode});
+With: BigDecimal x = a.divide(b, 40, RoundingMode.DOWN).setScale({scale}, {rounding_mode});
 NEVER use .doubleValue() or primitive division!""",
 
             ErrorCategory.MISSING_SETSCALE: f"""
@@ -934,7 +934,7 @@ Output ONE SINGLE STATEMENT using ONLY the variables shown above.""",
 
             ErrorCategory.SYNTAX_ERROR: f"""
 FIX: Java syntax error!
-For division: a.divide(b, 20, RoundingMode.HALF_UP) - NOT a/b or a.doubleValue()/b
+For division: a.divide(b, 40, RoundingMode.DOWN) - NOT a/b or a.doubleValue()/b
 For literals: new BigDecimal("12") - NOT just 12
 NEVER use .pow() with BigDecimal argument - it only takes int!
 End with: .setScale({scale}, {rounding_mode})""",
@@ -948,7 +948,7 @@ FIX: The expression produces different results!
             ErrorCategory.CHAINED_CALCULATION: f"""
 NOTE: This uses INTERMEDIATE VARIABLES (WS-STEP-*, WS-TEMP-*, etc.)
 These variables were ALREADY ROUNDED in previous computations.
-1. Use HIGH intermediate precision: .divide(x, 20, RoundingMode.HALF_UP)
+1. Use HIGH intermediate precision: .divide(x, 40, RoundingMode.DOWN)
 2. Apply final rounding: .setScale({scale}, {rounding_mode})
 3. Match operator order EXACTLY with COBOL
 4. Round once, at the end: a difference of one cent is still a difference.""",
@@ -969,7 +969,7 @@ ERROR: {error_message}
 CRITICAL: Output ONE SINGLE STATEMENT - no intermediate variables!
 
 CORRECT PATTERNS:
-• Simple: a.divide(b, 20, RoundingMode.HALF_UP).setScale({scale}, {rounding_mode});
-• Nested division: a.subtract(b).divide(c, 20, RoundingMode.HALF_UP).divide(d.divide(new BigDecimal("12"), 20, RoundingMode.HALF_UP), 20, RoundingMode.HALF_UP).setScale({scale}, {rounding_mode});
+• Simple: a.divide(b, 40, RoundingMode.DOWN).setScale({scale}, {rounding_mode});
+• Nested division: a.subtract(b).divide(c, 40, RoundingMode.DOWN).divide(d.divide(new BigDecimal("12"), 40, RoundingMode.DOWN), 40, RoundingMode.DOWN).setScale({scale}, {rounding_mode});
 
 Output ONLY ONE corrected Java statement (NO intermediate variables):"""

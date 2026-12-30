@@ -11,11 +11,8 @@ Usage:
 
 from __future__ import annotations
 
-import hashlib
 import tempfile
-from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -27,9 +24,9 @@ from verify_cbl.parsers import find_computes
 
 # Lazy import FastAPI to avoid import errors when not installed
 try:
-    from fastapi import FastAPI, HTTPException, UploadFile, File, Form
+    from fastapi import FastAPI, HTTPException
     from fastapi.middleware.cors import CORSMiddleware
-    from fastapi.responses import JSONResponse
+    from fastapi.responses import HTMLResponse
     FASTAPI_AVAILABLE = True
 except ImportError:
     FASTAPI_AVAILABLE = False
@@ -227,9 +224,15 @@ def create_app() -> "FastAPI":
         return {
             "name": "verify-cbl",
             "version": __version__,
+            "try": "/try",
             "docs": "/docs",
             "health": "/health",
         }
+
+    @app.get("/try", response_class=HTMLResponse, include_in_schema=False)
+    async def page() -> str:
+        """A form for `/check`."""
+        return (Path(__file__).parent / "page.html").read_text(encoding="utf-8")
 
     # =========================================================================
     # Check Endpoint - Single Statement Verification

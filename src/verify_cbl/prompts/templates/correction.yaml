@@ -21,12 +21,12 @@ fix_instructions:
 
     {rounding_example}
 
-    NOTE: Intermediate .divide() can use HALF_UP for precision, but FINAL .setScale() MUST use {rounding_mode}!
+    NOTE: COBOL cuts a division in the middle, so .divide() takes 40 decimals and DOWN. The FINAL .setScale() MUST use {rounding_mode}!
 
   DOUBLE_USED: |
     FIX: You used double/float which loses precision!
     Replace: double x = a / b;
-    With: BigDecimal x = a.divide(b, 20, RoundingMode.HALF_UP).setScale({scale}, {rounding_mode});
+    With: BigDecimal x = a.divide(b, 40, RoundingMode.DOWN).setScale({scale}, {rounding_mode});
     NEVER use .doubleValue() or primitive division!
 
   MISSING_SETSCALE: |
@@ -63,7 +63,7 @@ fix_instructions:
 
   SYNTAX_ERROR: |
     FIX: Java syntax error!
-    For division: a.divide(b, 20, RoundingMode.HALF_UP) - NOT a/b or a.doubleValue()/b
+    For division: a.divide(b, 40, RoundingMode.DOWN) - NOT a/b or a.doubleValue()/b
     For literals: new BigDecimal("12") - NOT just 12
     NEVER use .pow() with BigDecimal argument - it only takes int!
     End with: .setScale({scale}, {rounding_mode})
@@ -84,7 +84,7 @@ fix_instructions:
   CHAINED_CALCULATION: |
     NOTE: This uses INTERMEDIATE VARIABLES (WS-STEP-*, WS-TEMP-*, etc.)
     These variables were ALREADY ROUNDED in previous computations.
-    1. Use HIGH intermediate precision: .divide(x, 20, RoundingMode.HALF_UP)
+    1. Use HIGH intermediate precision: .divide(x, 40, RoundingMode.DOWN)
     2. Apply final rounding: .setScale({scale}, {rounding_mode})
     3. Match operator order EXACTLY with COBOL
     4. Small drift (< 0.05) may be acceptable due to chained rounding.
@@ -107,8 +107,8 @@ targeted_correction: |
   ⚠️ EXCEPTION: FUNCTION ANNUITY may use intermediate variables due to complex formula.
 
   CORRECT PATTERNS:
-  • Simple: a.divide(b, 20, RoundingMode.HALF_UP).setScale({scale}, {rounding_mode});
-  • Nested division: a.subtract(b).divide(c, 20, RoundingMode.HALF_UP).divide(d.divide(new BigDecimal("12"), 20, RoundingMode.HALF_UP), 20, RoundingMode.HALF_UP).setScale({scale}, {rounding_mode});
+  • Simple: a.divide(b, 40, RoundingMode.DOWN).setScale({scale}, {rounding_mode});
+  • Nested division: a.subtract(b).divide(c, 40, RoundingMode.DOWN).divide(d.divide(new BigDecimal("12"), 40, RoundingMode.DOWN), 40, RoundingMode.DOWN).setScale({scale}, {rounding_mode});
 
   COBOL FUNCTION PATTERNS:
   • FUNCTION NUMVAL(x): varName.setScale({scale}, {rounding_mode});

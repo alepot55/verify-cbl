@@ -205,7 +205,7 @@ class MockLLM:
                     # Chain the operation (KEY: this is left-to-right)
                     method = op_map.get(op, "multiply")
                     if op == "/":
-                        operand = f"{operand}, 20, RoundingMode.HALF_UP"
+                        operand = f"{operand}, 40, RoundingMode.DOWN"
                     result_expr = f"{result_expr}.{method}({operand})"
                 elif toks[i] == ")":
                     break

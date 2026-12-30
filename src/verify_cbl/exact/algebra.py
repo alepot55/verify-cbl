@@ -386,7 +386,14 @@ class Algebra:
     def _range_pow(a: Range, n: Range) -> Range:
         top = max(len(str(a.size.numerator)), len(str(a.low.denominator)), 1) * int(n.high)
         if top > 4000:
-            raise TooBig
+            # Too long to write down: a power of ten that is surely above.
+            longest = len(str(int(a.size) + 1)) * int(n.high)
+            if longest > 40_000:
+                raise TooBig
+            high = Fraction(10**longest)
+            low = Fraction(1) if a.low >= 1 else Fraction(0) if a.low >= 0 else -high
+            fine = a.unit is not None and a.unit.numerator == 1 and top <= 40_000
+            return Range(low, high, a.unit ** int(n.high) if fine and a.unit else None)
         times = {int(n.low), int(n.high)}
         ends = [x**k for x in (a.low, a.high) for k in times]
         if a.low < 0:

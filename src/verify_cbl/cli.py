@@ -1385,7 +1385,8 @@ def serve(
         Panel.fit(
             "[bold cyan]verify-cbl API Server[/bold cyan]\n"
             f"Starting on http://{host}:{port}\n\n"
-            "[dim]Docs: http://{host}:{port}/docs[/dim]",
+            f"[dim]Page: http://{host}:{port}/try\n"
+            f"Docs: http://{host}:{port}/docs[/dim]",
             border_style="cyan",
         )
     )
@@ -1402,82 +1403,18 @@ def serve(
 
 @app.command(name="demo-web")
 def demo_web(
-    port: Annotated[
-        int,
-        typer.Option(
-            "--port",
-            "-p",
-            help="Port for demo web server.",
-        ),
-    ] = 8080,
+    port: Annotated[int, typer.Option("--port", "-p", help="Port on this computer.")] = 8000,
     open_browser: Annotated[
-        bool,
-        typer.Option(
-            "--open/--no-open",
-            help="Open browser automatically.",
-        ),
+        bool, typer.Option("--open/--no-open", help="Open the browser.")
     ] = True,
 ) -> None:
-    """Start the interactive web demo.
-
-    Serves a landing page with an interactive demo playground
-    that showcases verify-cbl capabilities.
-
-    Example:
-        verify-cbl demo-web --port 8080
-    """
-    import http.server
-    import socketserver
+    """Open a page where you paste a COBOL statement and a line of Java. Needs the extra `api`."""
     import threading
     import webbrowser
-    from pathlib import Path
 
-    # Find demo directory
-    demo_dir = Path(__file__).parent.parent.parent / "demo"
-    if not demo_dir.exists():
-        # Try relative to cwd
-        demo_dir = Path("demo")
-
-    if not demo_dir.exists() or not (demo_dir / "index.html").exists():
-        error_console.print(
-            "[red]Error:[/red] Demo files not found.\n"
-            "Expected: demo/index.html"
-        )
-        raise typer.Exit(1)
-
-    console.print()
-    console.print(
-        Panel.fit(
-            "[bold cyan]verify-cbl Web Demo[/bold cyan]\n"
-            f"Starting on http://localhost:{port}\n\n"
-            "[dim]Press Ctrl+C to stop[/dim]",
-            border_style="cyan",
-        )
-    )
-    console.print()
-
-    # Create handler
-    handler = http.server.SimpleHTTPRequestHandler
-
-    # Change to demo directory
-    import os
-    os.chdir(demo_dir)
-
-    try:
-        with socketserver.TCPServer(("", port), handler) as httpd:
-            if open_browser:
-                # Open browser in background thread
-                def open_url():
-                    import time
-                    time.sleep(0.5)
-                    webbrowser.open(f"http://localhost:{port}")
-
-                threading.Thread(target=open_url, daemon=True).start()
-
-            console.print(f"[green]Serving demo at http://localhost:{port}[/green]")
-            httpd.serve_forever()
-    except KeyboardInterrupt:
-        console.print("\n[yellow]Demo server stopped.[/yellow]")
+    if open_browser:
+        threading.Timer(1.5, webbrowser.open, [f"http://127.0.0.1:{port}/try"]).start()
+    serve(host="127.0.0.1", port=port, reload=False)
 
 
 @app.command(name="demo-streamlit")
@@ -1496,8 +1433,6 @@ def demo_streamlit(
     A full-featured demo with:
     - Real-time COBOL/Java verification
     - Industry case studies (payroll, insurance, banking)
-    - ROI calculator for migration projects
-    - Economic impact analysis
 
     Example:
         verify-cbl demo-streamlit --port 8501
