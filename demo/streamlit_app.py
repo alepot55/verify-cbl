@@ -1,6 +1,6 @@
 """
 verify-cbl Demo - COBOL to Java Translation with Z3 Verification
-Clean interface with detailed verification insights and ROI analysis.
+Clean interface with detailed verification insights.
 """
 
 import streamlit as st
@@ -30,7 +30,6 @@ except ImportError:
 class Example:
     name: str
     path: str
-    transactions_daily: int
     description: str
 
 
@@ -38,31 +37,26 @@ EXAMPLES = {
     "payroll": Example(
         "Payroll Calculation",
         "tests/industrial_cases/case1_payroll_complex.cbl",
-        2500,
         "Gross/net pay with taxes, overtime, bonuses"
     ),
     "insurance": Example(
         "Insurance Premium",
         "tests/industrial_cases/case2_insurance_premium.cbl",
-        15000,
         "Base premium with risk factors and interest"
     ),
     "loan": Example(
         "Loan Amortization",
         "tests/industrial_cases/case3_loan_amortization.cbl",
-        25000,
         "French amortization with APR calculation"
     ),
     "chained": Example(
         "Chained Rounding",
         "tests/industrial_cases/case4_chained_rounding.cbl",
-        100000,
         "Maximum penny drift scenario"
     ),
     "forex": Example(
         "Forex Settlement",
         "tests/industrial_cases/case5_forex_settlement.cbl",
-        50000,
         "Multi-currency with spread and commissions"
     ),
 }
@@ -413,164 +407,6 @@ def render_verification_details(result):
                 st.markdown(f"- `{failure}`")
 
 
-def render_roi_analysis(result):
-    """Show financial impact analysis comparing verify-cbl vs standard LLM translation."""
-    with st.expander("#### Financial Impact Analysis", expanded=False):
-        # Count ONLY math statements (those that can be formally verified)
-        math_verified = 0  # Z3 or fuzzing verified
-        math_unverified = 0  # Math that failed verification
-        non_math = 0  # CALL, DISPLAY, MOVE, etc.
-
-        for block in result.blocks:
-            method = getattr(block, 'verification_method', 'unknown')
-            if 'llm_only' in method:
-                non_math += 1
-            elif 'formal' in method or 'proven' in method.lower() or 'fuzzing' in method or 'hybrid' in method:
-                math_verified += 1
-            else:
-                math_unverified += 1
-
-        total_math = math_verified + math_unverified
-        math_rate = (math_verified / total_math * 100) if total_math > 0 else 0
-
-        st.markdown("**Scenario: Standard LLM Translation vs verify-cbl**")
-        st.caption("Compares risk of using plain LLM translation vs Z3-verified translation")
-
-        # Editable parameters
-        col1, col2, col3 = st.columns(3)
-
-        with col1:
-            daily_tx = st.number_input(
-                "Daily Transactions",
-                min_value=100,
-                max_value=10_000_000,
-                value=st.session_state.get("transactions_daily", 10000),
-                step=1000,
-                key="roi_daily_tx"
-            )
-
-        with col2:
-            avg_drift = st.number_input(
-                "Avg Drift (€/error)",
-                min_value=0.001,
-                max_value=1.0,
-                value=0.01,
-                step=0.005,
-                format="%.3f",
-                key="roi_avg_drift",
-                help="Typical penny drift per calculation error"
-            )
-
-        with col3:
-            llm_error_rate = st.number_input(
-                "LLM Error Rate (%)",
-                min_value=1,
-                max_value=30,
-                value=8,
-                step=1,
-                key="roi_llm_error",
-                help="Typical error rate for LLM-only math translation (industry avg: 5-15%)"
-            ) / 100
-
-        # Calculations
-        working_days = 250
-        annual_tx = daily_tx * working_days
-
-        # Standard LLM: all math statements have error risk
-        standard_risk = total_math * llm_error_rate * avg_drift * annual_tx
-
-        # verify-cbl: only unverified math has error risk (verified = 0% error)
-        verifycbl_risk = math_unverified * llm_error_rate * avg_drift * annual_tx
-
-        # Value added by verify-cbl
-        risk_avoided = standard_risk - verifycbl_risk
-
-        # Audit/regulatory multiplier (errors in production cost more to fix)
-        audit_multiplier = 10
-        total_value = risk_avoided * (1 + audit_multiplier)
-
-        st.markdown("---")
-
-        # Results display
-        st.markdown("**Comparison**")
-        col1, col2, col3 = st.columns(3)
-
-        with col1:
-            st.metric(
-                "Math Verification Rate",
-                f"{math_rate:.0f}%",
-                f"{math_verified}/{total_math} math statements",
-                delta_color="normal" if math_verified > 0 else "off"
-            )
-
-        with col2:
-            st.metric(
-                "Standard LLM Risk",
-                format_currency(standard_risk),
-                f"{total_math} × {llm_error_rate*100:.0f}% error rate",
-                delta_color="off"
-            )
-
-        with col3:
-            st.metric(
-                "verify-cbl Risk",
-                format_currency(verifycbl_risk),
-                f"only {math_unverified} unverified" if math_unverified > 0 else "0 unverified",
-                delta_color="normal" if verifycbl_risk < standard_risk else "off"
-            )
-
-        # Value highlight
-        if risk_avoided > 0:
-            st.success(f"**Annual Risk Reduction: {format_currency(risk_avoided)}** (×{audit_multiplier+1} with audit costs = {format_currency(total_value)})")
-        else:
-            st.info("No math statements to verify")
-
-        # Calculation breakdown
-        with st.expander("Calculation Details"):
-            st.markdown(f"""
-**Assumptions:**
-- LLM-only translation has ~{llm_error_rate*100:.0f}% error rate for financial math
-- Z3-verified statements have 0% error (mathematical proof)
-- Audit/regulatory costs multiply errors by {audit_multiplier+1}×
-
-**Standard LLM Translation (baseline):**
-```
-Annual risk = math_statements × error_rate × drift × transactions
-            = {total_math} × {llm_error_rate*100:.0f}% × €{avg_drift:.3f} × {annual_tx:,}
-            = {format_currency(standard_risk)}
-```
-
-**With verify-cbl:**
-```
-Verified (0% error): {math_verified} statements
-Unverified:          {math_unverified} statements
-
-Annual risk = unverified × error_rate × drift × transactions
-            = {math_unverified} × {llm_error_rate*100:.0f}% × €{avg_drift:.3f} × {annual_tx:,}
-            = {format_currency(verifycbl_risk)}
-```
-
-**Value of verify-cbl:**
-```
-Risk reduction      = {format_currency(standard_risk)} - {format_currency(verifycbl_risk)} = {format_currency(risk_avoided)}
-With audit costs    = {format_currency(risk_avoided)} × {audit_multiplier+1} = {format_currency(total_value)}
-```
-            """)
-
-
-def format_currency(amount: float) -> str:
-    if amount >= 1_000_000:
-        return f"€{amount/1_000_000:.1f}M"
-    elif amount >= 1_000:
-        return f"€{amount/1_000:.1f}K"
-    else:
-        return f"€{amount:.0f}"
-
-
-# =============================================================================
-# Main App
-# =============================================================================
-
 def main():
     setup_page()
     render_sidebar()
@@ -607,7 +443,6 @@ def main():
             if path.exists():
                 st.session_state.cobol_content = path.read_text()
                 st.session_state.source_name = path.stem
-                st.session_state.transactions_daily = ex.transactions_daily
 
     with col2:
         pasted = st.text_area(
@@ -646,11 +481,6 @@ def main():
 
             # Verification details
             render_verification_details(result)
-
-            st.markdown("")
-
-            # ROI analysis
-            render_roi_analysis(result)
 
             st.markdown("")
 

@@ -1,0 +1,17 @@
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. TAXES.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-INCOME   PIC 9(6)V99.
+       01 WS-LIMIT    PIC 9(5) VALUE 28000.
+       01 WS-GROSS    PIC 9(6)V99.
+       01 WS-TAX      PIC 9(6)V99.
+       PROCEDURE DIVISION.
+       CALC-TAX.
+           IF WS-INCOME > WS-LIMIT
+               COMPUTE WS-GROSS ROUNDED = WS-LIMIT * 0.23
+               COMPUTE WS-TAX ROUNDED =
+                   WS-GROSS + (WS-INCOME - WS-LIMIT) * 0.35
+           ELSE
+               COMPUTE WS-TAX ROUNDED = WS-INCOME * 0.23
+           END-IF.

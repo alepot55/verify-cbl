@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>verify-cbl</title>
+<style>
+  :root { color-scheme: light dark; --line: light-dark(#ccc, #444); --same: light-dark(#1a7f37, #4ac26b); --not: light-dark(#b42318, #ff7b72); }
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 46rem; margin: 0 auto; padding: 1.5rem 1rem 4rem; }
+  label { display: block; margin: 1rem 0 .25rem; font-weight: 600; }
+  textarea, input, select { width: 100%; box-sizing: border-box; padding: .6rem; font: 15px/1.4 ui-monospace, monospace; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: inherit; }
+  option { color: CanvasText; background: Canvas; }
+  .row { display: grid; grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr)); gap: 0 1rem; align-items: end; }
+  .tick { display: flex; gap: .5rem; font-weight: 400; align-items: center; } .tick input { width: auto; }
+  button { margin-top: 1.25rem; padding: .7rem 1.4rem; font: inherit; font-weight: 600; border: 0; border-radius: 6px; background: light-dark(#1f2328, #f0f3f6); color: light-dark(#fff, #1f2328); cursor: pointer; }
+  #answer { margin-top: 2rem; border-top: 1px solid var(--line); padding-top: 1rem; }
+  h2 { font-size: 1.2rem; margin: 0 0 .5rem; } .same { color: var(--same); } .not { color: var(--not); }
+  dl { display: grid; grid-template-columns: max-content 1fr; gap: .25rem 1.5rem; margin: 0; } dd { margin: 0; font-family: ui-monospace, monospace; overflow-wrap: anywhere; }
+</style>
+<h1>COBOL against Java</h1>
+<p>Do these two lines give the same amount, on every value the fields can hold?</p>
+<form id="form">
+  <label for="cobol">COBOL statement</label>
+  <textarea id="cobol" rows="2" required>COMPUTE TAX ROUNDED = AMOUNT / COUNT * 0.22.</textarea>
+  <label for="cobol_vars">Fields, as NAME:PIC</label>
+  <input id="cobol_vars" value="AMOUNT:9(5)V99, COUNT:9(3), TAX:9(5)V99">
+  <label for="java">Line of Java</label>
+  <textarea id="java" rows="4" required>BigDecimal tax = amount.divide(count, 20, RoundingMode.HALF_UP)
+    .multiply(new BigDecimal("0.22"))
+    .setScale(2, RoundingMode.HALF_UP);</textarea>
+  <div class="row">
+    <div><label for="dialect">Compiler</label>
+      <select id="dialect"><option value="gnucobol">GnuCOBOL</option><option value="ibm">IBM, ARITH(COMPAT)</option><option value="ibm-extend">IBM, ARITH(EXTEND)</option></select></div>
+    <label class="tick"><input type="checkbox" id="assume_fits">The result always fits its field</label>
+  </div>
+  <button>Compare</button>
+</form>
+<section id="answer" aria-live="polite" hidden></section>
+<script>
+const $ = id => document.getElementById(id), box = $("answer");
+const add = (to, tag, text, cls) => { const e = to.appendChild(document.createElement(tag)); e.textContent = text; if (cls) e.className = cls; return e; };
+$("form").addEventListener("submit", async event => {
+  event.preventDefault();
+  const ask = Object.fromEntries(["cobol", "cobol_vars", "java", "dialect"].map(id => [id, $(id).value]));
+  ask.assume_fits = $("assume_fits").checked;
+  box.hidden = false; box.replaceChildren(); add(box, "p", "Working…");
+  try {
+    const reply = await fetch("/check", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(ask) });
+    const found = await reply.json();
+    box.replaceChildren();
+    if (!reply.ok) { add(box, "h2", "Not compared"); add(box, "p", String(found.detail)); return; }
+    add(box, "h2", found.message, found.is_equivalent ? "same" : found.is_unknown ? "" : "not");
+    const list = add(box, "dl", ""), row = (name, value) => { add(list, "dt", name); add(list, "dd", value); };
+    const example = found.counter_example;
+    if (example) {
+      for (const [name, value] of Object.entries(example.inputs)) row(name, value);
+      row("COBOL gives", example.cobol_output);
+      row("Java gives", example.java_output ?? "no number: an exception or an infinity");
+    }
+    row(found.is_equivalent ? "Proved by" : "Found by", `${found.method}, ${found.verification_time_ms.toFixed(0)} ms`);
+    if (found.too_long) add(box, "p", "The result does not fit its field there, and COBOL drops its first digits. Wherever it fits, the two are proved the same.");
+    if (found.assumed.length) add(box, "p", `Read as 9(7)V99, because no PIC was given: ${found.assumed.join(", ")}.`);
+    for (const note of found.notes) add(box, "p", note);
+  } catch (error) { box.replaceChildren(); add(box, "h2", "No answer from the server"); }
+});
+</script>

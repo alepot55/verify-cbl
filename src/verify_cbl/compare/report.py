@@ -7,20 +7,18 @@ in JSON, CSV, and PDF formats.
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 from verify_cbl.compare.fix_suggestions import (
-    FixSuggestion,
     generate_all_suggestions,
 )
 from verify_cbl.compare.matcher import (
     MatchConfidence,
     MatchResult,
-    VerificationDetail,
 )
 
 
@@ -78,7 +76,6 @@ class CompareReportGenerator:
         match_result: MatchResult,
         cobol_file: str,
         java_file: str,
-        transactions_per_year: int = 1_000_000,
     ) -> CompareReport:
         """Generate a comparison report.
 
@@ -86,7 +83,6 @@ class CompareReportGenerator:
             match_result: The match and verification result.
             cobol_file: Path to COBOL source file.
             java_file: Path to Java source file.
-            transactions_per_year: Estimated annual transaction volume.
 
         Returns:
             CompareReport with all analysis data.
@@ -97,13 +93,7 @@ class CompareReportGenerator:
         )
 
         # Build summary
-        report.summary = {
-            **match_result.summary,
-            "transactions_per_year": transactions_per_year,
-            "estimated_annual_risk": self._calculate_annual_risk(
-                match_result.verifications, transactions_per_year
-            ),
-        }
+        report.summary = dict(match_result.summary)
 
         # Build matched statements list
         for pair in match_result.matched_pairs:
@@ -161,6 +151,8 @@ class CompareReportGenerator:
                         else None
                     ),
                     "verification_method": detail.verification_method,
+                    "too_long_for_the_field": detail.too_long,
+                    "proved_java": detail.proved_java,
                 }
                 report.drift_details.append(drift_dict)
 
@@ -194,55 +186,6 @@ class CompareReportGenerator:
             })
 
         return report
-
-    def _calculate_annual_risk(
-        self,
-        verifications: list[VerificationDetail],
-        transactions_per_year: int,
-    ) -> dict[str, Any]:
-        """Calculate estimated annual financial risk."""
-        total_drift = Decimal("0")
-        drift_count = 0
-        max_drift = Decimal("0")
-
-        for detail in verifications:
-            if detail.drift_detected and detail.drift_amount is not None:
-                drift_count += 1
-                drift = abs(detail.drift_amount)
-                total_drift += drift
-                if drift > max_drift:
-                    max_drift = drift
-
-        if drift_count == 0:
-            return {
-                "total_potential_drift_per_transaction": "0",
-                "max_single_drift": "0",
-                "affected_statements": 0,
-                "estimated_annual_risk_eur": "0",
-                "risk_level": "NONE",
-            }
-
-        avg_drift = total_drift / drift_count
-        annual_risk = avg_drift * transactions_per_year
-
-        # Determine risk level
-        if annual_risk >= 10000:
-            risk_level = "CRITICAL"
-        elif annual_risk >= 1000:
-            risk_level = "HIGH"
-        elif annual_risk >= 100:
-            risk_level = "MEDIUM"
-        else:
-            risk_level = "LOW"
-
-        return {
-            "total_potential_drift_per_transaction": str(total_drift),
-            "avg_drift_per_statement": str(avg_drift),
-            "max_single_drift": str(max_drift),
-            "affected_statements": drift_count,
-            "estimated_annual_risk_eur": str(annual_risk),
-            "risk_level": risk_level,
-        }
 
     def save_json(self, report: CompareReport, output_path: str | Path) -> Path:
         """Save report as JSON.
@@ -360,19 +303,9 @@ class CompareReportGenerator:
         lines.append(f"  Matched pairs:           {summary.get('matched', 0)}")
         lines.append(f"  Equivalent:              {summary.get('equivalent', 0)}")
         lines.append(f"  Drift detected:          {summary.get('drift_detected', 0)}")
-        lines.append(f"  Errors:                  {summary.get('errors', 0)}")
+        lines.append(f"  Undecided:               {summary.get('undecided', 0)}")
+        lines.append(f"  Not read:                {summary.get('errors', 0)}")
         lines.append("")
-
-        # Risk assessment
-        risk = summary.get("estimated_annual_risk", {})
-        if risk:
-            lines.append("RISK ASSESSMENT")
-            lines.append("-" * 40)
-            lines.append(f"  Risk level:              {risk.get('risk_level', 'N/A')}")
-            lines.append(f"  Affected statements:     {risk.get('affected_statements', 0)}")
-            lines.append(f"  Max single drift:        {risk.get('max_single_drift', '0')}")
-            lines.append(f"  Est. annual risk (EUR):  {risk.get('estimated_annual_risk_eur', '0')}")
-            lines.append("")
 
         # Drift details
         if report.drift_details:

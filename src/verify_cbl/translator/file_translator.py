@@ -23,19 +23,11 @@ Usage:
 from __future__ import annotations
 
 import re
-from decimal import Decimal
 from pathlib import Path
 
-from verify_cbl.agent import MigrationAgent, MockLLM
-from verify_cbl.engine import FuzzingEngine
-from verify_cbl.ir import NumericType, RoundingOp
+from verify_cbl.agent import MigrationAgent, RuleWriter
+from verify_cbl.exact import UNREAD, Field, Limits, check_statement
 from verify_cbl.parsers import (
-    CobolComputeParser,
-    JavaMathParser,
-    JavaSymbolTable,
-    JavaVariableInfo,
-    read_java,
-    SymbolTable,
     StatementType,
     CobolStatement,
     CobolParagraph,
@@ -156,14 +148,14 @@ Java statement:"""
         """Initialize the file translator.
 
         Args:
-            llm: LLM provider for structure translation. If None, uses MockLLM.
+            llm: LLM provider for structure translation. If None, uses RuleWriter.
             max_math_attempts: Max attempts for math verification.
             z3_timeout_ms: Timeout for Z3 solver.
             fuzzing_iterations: Number of fuzzing iterations for fallback verification.
             fuzzing_seed: Explicit seed for reproducibility, or None for random.
             verbose: Print progress messages.
         """
-        self.llm = llm or MockLLM()
+        self.llm = llm or RuleWriter()
         self.max_math_attempts = max_math_attempts
         self.z3_timeout_ms = z3_timeout_ms
         self.fuzzing_iterations = fuzzing_iterations
@@ -183,8 +175,7 @@ Java statement:"""
             verbose=False,
         )
 
-        # Fuzzing engine for fallback verification (P0.2 industrial fix)
-        self.fuzzing_engine = FuzzingEngine(num_iterations=fuzzing_iterations)
+        self._limits = Limits(tries=fuzzing_iterations, solver_seconds=z3_timeout_ms / 1000)
 
     def translate_file(
         self,
@@ -503,11 +494,12 @@ Java statement:"""
                     was_verified=True,
                     verification_passed=True,
                     line_number=stmt.line_number,
+                    overflow_risk=agent_result.has_overflow_risk,
                 )
                 result.blocks.append(block)
 
-                # Add comment showing verification
-                return f"// VERIFIED: {stmt.text}\n{java_code}"
+                said = "VERIFIED" if proved else "NO DIFFERENCE FOUND, not proved"
+                return f"// {said}: {stmt.text}\n{java_code}"
 
             else:
                 # Verification failed - use LLM fallback with fuzzing verification (P0.2)
@@ -537,7 +529,7 @@ Java statement:"""
                 result.blocks.append(block)
 
                 if fuzzing_passed:
-                    return f"// FUZZING VERIFIED: {stmt.text}\n{fallback}"
+                    return f"// NO DIFFERENCE FOUND, not proved: {stmt.text}\n{fallback}"
                 else:
                     return f"// WARNING: LLM output NOT verified\n// COBOL: {stmt.text}\n{fallback}"
 
@@ -797,11 +789,7 @@ Java statement:"""
         ctx: TranslationContext,
         result: TranslationResult,
     ) -> bool:
-        """Re-verify LLM-generated code with fuzzing (P0.2 industrial fix).
-
-        This provides a safety net for LLM-generated code that couldn't
-        be formally verified. Fuzzing tests 10k random inputs to detect
-        divergences.
+        """Check the line the model wrote on its own, after the agent gave up.
 
         Args:
             stmt: The original COBOL statement.
@@ -810,63 +798,28 @@ Java statement:"""
             result: Translation result for recording warnings.
 
         Returns:
-            True if fuzzing passes (no divergence found), False otherwise.
+            Whether no difference was found.
         """
+        fields = {}
+        for var in ctx.scan_result.variables:
+            if var.pic:
+                try:
+                    fields[var.name.upper()] = Field.from_picture(var.name.upper(), var.pic)
+                except UNREAD:
+                    continue  # not a number
         try:
-            # Build symbol table from context
-            cobol_symbols = SymbolTable()
-            for var in ctx.scan_result.variables:
-                if var.pic:
-                    cobol_symbols.define(var.name, var.pic)
-
-            # Parse COBOL expression
-            cobol_parser = CobolComputeParser(cobol_symbols, auto_declare=True)
-            cobol_result = cobol_parser.parse(self._normalize_to_compute(stmt))
-            cobol_expr = cobol_result.expression
-
-            # Build shared inputs - all_variables() already returns Variable objects
-            shared_inputs = cobol_symbols.all_variables()
-
-            # Parse Java expression
-            java_symbols = JavaSymbolTable()
-            for name in (var.name for var in shared_inputs):
-                java_symbols._variables[ctx.name_mapper.to_java(name)] = JavaVariableInfo(
-                    name=name,
-                    type_=NumericType.DECIMAL,
-                    min_value=Decimal("0.01"),
-                    max_value=Decimal("100.00"),
-                )
-
-            java_parser = JavaMathParser(java_symbols, auto_declare=False)
-            reading = read_java(java_code, rounding=None)
-            java_expr = java_parser.parse(reading.code).expression
-            if reading.rounding is not None:
-                java_expr = RoundingOp(
-                    operand=java_expr, scale=reading.scale, mode=reading.rounding
-                )
-
-            # Run fuzzing verification
-            fuzzing_result = self.fuzzing_engine.verify_equivalence(
-                cobol_expr, java_expr, shared_inputs
+            check = check_statement(
+                self._normalize_to_compute(stmt), java_code, fields, limits=self._limits
             )
-
-            if not fuzzing_result.is_equivalent:
-                # Fuzzing found divergence
-                ce = fuzzing_result.counter_example
-                if ce:
-                    result.verification_failures.append(
-                        f"Line {stmt.line_number}: LLM fuzzing failed - "
-                        f"drift {ce.difference:.4f} at inputs {ce.inputs}"
-                    )
-                return False
-
-            return True
-
-        except Exception as e:
-            # If parsing fails, we can't verify - report as unverified
-            if self.verbose:
-                print(f"      [Fuzzing parse error: {e}]")
+        except UNREAD as e:
+            result.verification_failures.append(f"Line {stmt.line_number}: not read - {e}")
             return False
+        example = check.result(assume_fits=True).counter_example
+        if example is not None:
+            result.verification_failures.append(
+                f"Line {stmt.line_number}: drift {example.difference:f} at inputs {example.inputs}"
+            )
+        return check.same_when_it_fits or check.only_tried
 
     def _translate_if_with_compute(
         self,

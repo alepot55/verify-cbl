@@ -51,7 +51,7 @@ CMD ["--help"]
 # Labels
 LABEL org.opencontainers.image.title="verify-cbl"
 LABEL org.opencontainers.image.description="Formal verification for COBOL to Java migration"
-LABEL org.opencontainers.image.version="0.2.0"
+LABEL org.opencontainers.image.version="0.3.0"
 LABEL org.opencontainers.image.authors="Alessandro Potenza <ap.alessandro.potenza@gmail.com>"
 
 

@@ -1,0 +1,12 @@
+{
+  "pairs": 42,
+  "answers": {
+    "equal": 12,
+    "different": 30
+  },
+  "equal_by": {
+    "algebra": 12
+  },
+  "not_expected": 0,
+  "seconds": 0.29
+}

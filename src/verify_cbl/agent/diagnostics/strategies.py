@@ -187,7 +187,7 @@ class ChainedCalculationDiagnoser:
             message=message,
             suggestions=[
                 "This expression uses variables from PREVIOUS calculations",
-                "Use HIGH intermediate precision: .divide(x, 20, RoundingMode.HALF_UP)",
+                "Use HIGH intermediate precision: .divide(x, 40, RoundingMode.DOWN)",
                 f"Apply final rounding: .setScale(2, RoundingMode.{ctx.expected_rounding_mode})",
                 "Ensure operator order matches COBOL exactly",
             ],

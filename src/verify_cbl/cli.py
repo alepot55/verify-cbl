@@ -12,7 +12,7 @@ Usage:
 
 from __future__ import annotations
 
-from decimal import Decimal
+from pathlib import Path
 from typing import Annotated
 
 import typer
@@ -22,21 +22,21 @@ from rich.table import Table
 from rich.text import Text
 
 from verify_cbl import __version__
-from verify_cbl.engine import HybridEngine, SymbolicEngine
-from verify_cbl.ir import NumericType, RangeConstraint, RoundingMode, Variable
-from verify_cbl.parsers import (
-    CobolComputeParser,
-    CobolParseError,
-    JavaMathParser,
-    JavaParseError,
-    JavaSymbolTable,
-    JavaVariableInfo,
-    SymbolTable,
-    find_computes,
-    read_java,
+from verify_cbl.exact import (
+    DIALECTS,
+    GNUCOBOL,
+    UNREAD,
+    Answer,
+    Check,
+    Limits,
+    check_paragraph,
+    check_statement,
+    fields_from,
+    fields_of,
+    ranges_from,
 )
-from verify_cbl.reporting import Severity, VerificationMethod, VerificationResult
-from verify_cbl.utils.naming import cobol_to_java_name
+from verify_cbl.exact.write import write_java
+from verify_cbl.parsers import find_computes
 
 # CLI app
 app = typer.Typer(
@@ -75,201 +75,102 @@ def main(
     pass
 
 
-def parse_cobol_vars(vars_str: str, symbol_table: SymbolTable) -> None:
-    """Parse COBOL variable definitions.
+Dialect = Annotated[
+    str,
+    typer.Option(
+        "--dialect",
+        help="The rules for a result in the middle: gnucobol, ibm (ARITH(COMPAT)) or ibm-extend.",
+    ),
+]
+Timeout = Annotated[
+    int, typer.Option("--timeout", "-t", help="Milliseconds for each call to Z3.")
+]
+JavaRounding = Annotated[
+    str,
+    typer.Option(
+        "--java-rounding",
+        "-jr",
+        help="What the program does later to a line that does not round: none, down, up, floor, "
+        "ceil, half_up, half_down or half_even.",
+    ),
+]
+AssumeFits = Annotated[
+    bool,
+    typer.Option(
+        "--assume-fits",
+        help="Take for granted that a result fits its COBOL field. Otherwise an amount that is too "
+        "long counts as a difference: COBOL drops its first digits.",
+    ),
+]
+NoEffect = Annotated[bool, typer.Option(hidden=True)]
+Tries = Annotated[
+    int,
+    typer.Option("--fuzzing-iterations", help="How many inputs to try before looking for a proof."),
+]
 
-    Format: "VAR1:PIC1,VAR2:PIC2" or "VAR1:PIC1 VAR2:PIC2"
-    Example: "AMT:9(5)V99,RATE:9V9(4)"
-    """
-    if not vars_str:
-        return
 
-    # Split by comma or whitespace
-    parts = vars_str.replace(",", " ").split()
+def show_check(found: Check, cobol: str, java: str, assume_fits: bool = False) -> bool:
+    """Prints what was found. Returns whether the two amounts are the same."""
+    v = found.verdict if assume_fits else found.shown
+    same = v.answer is Answer.EQUAL
+    if same:
+        title, style = f"✅ THE SAME ON EVERY INPUT, proved by {v.how.value}", "green"
+    elif v.answer is Answer.UNKNOWN:
+        title, style = "❔ NOT DECIDED", "yellow"
+    else:
+        title, style = "🚨 PENNY DRIFT: the two amounts differ", "red"
+    console.print()
+    console.print(Panel(Text(title, style=f"bold {style}"), expand=False, border_style=style))
 
-    for part in parts:
-        part = part.strip()
-        if not part:
-            continue
-
-        if ":" not in part:
-            raise typer.BadParameter(
-                f"Invalid variable format: '{part}'. Expected 'NAME:PIC' (e.g., 'AMT:9(5)V99')"
-            )
-
-        name, pic = part.split(":", 1)
-        try:
-            symbol_table.define(name.strip(), pic.strip())
-        except ValueError as e:
-            raise typer.BadParameter(str(e)) from e
-
-
-def parse_java_vars(
-    vars_str: str | None,
-    cobol_symbols: SymbolTable,
-    *,
-    use_discrete: bool = False,
-) -> list[Variable]:
-    """Create shared input variables from COBOL definitions.
-
-    For accurate penny drift detection with reasonable Z3 performance,
-    we use DECIMAL arithmetic for both COBOL and Java expressions,
-    but with different rounding modes. This models the semantic difference
-    without requiring expensive floating-point theory solving.
-
-    Args:
-        vars_str: Optional explicit variable definitions.
-        cobol_symbols: COBOL symbol table to derive variables from.
-        use_discrete: If True, constrain inputs to valid COBOL discrete values.
-                      Slower but counter-examples are valid COBOL values.
-    """
-    numeric_type = NumericType.DECIMAL
-
-    if not vars_str:
-        # Use COBOL variable names with constrained range for fast Z3 solving
-        result = []
-        for var in cobol_symbols.all_variables():
-            # Only use discrete steps if requested (slower but more precise)
-            var_info = cobol_symbols._variables.get(var.name.upper())
-            decimal_places = (var_info.decimal_digits if var_info else 2) if use_discrete else None
-
-            shared_var = Variable(
-                name=var.name,  # Keep COBOL name (uppercase)
-                type_=numeric_type,
-                constraints=(
-                    RangeConstraint(
-                        min_value=Decimal("0.01"),
-                        max_value=Decimal("100.00"),
-                        decimal_places=decimal_places,
-                    ),
-                ),
-            )
-            result.append(shared_var)
-        return result
-
-    # Parse explicit variable definitions
-    # Format: "var1:min:max,var2:min:max"
-    result = []
-    parts = vars_str.replace(",", " ").split()
-
-    for part in parts:
-        part = part.strip()
-        if not part:
-            continue
-
-        segments = part.split(":")
-        if len(segments) == 1:
-            # Just name, use defaults (2 decimal places for currency)
-            result.append(
-                Variable(
-                    name=segments[0].upper(),  # Normalize to uppercase
-                    type_=numeric_type,
-                    constraints=(
-                        RangeConstraint(
-                            min_value=Decimal("0.01"),
-                            max_value=Decimal("100.00"),
-                            decimal_places=2,  # Default for currency
-                        ),
-                    ),
-                )
-            )
-        elif len(segments) == 3:
-            # name:min:max (assume 2 decimal places)
-            name, min_val, max_val = segments
-            result.append(
-                Variable(
-                    name=name.upper(),
-                    type_=numeric_type,
-                    constraints=(
-                        RangeConstraint(
-                            min_value=Decimal(min_val),
-                            max_value=Decimal(max_val),
-                            decimal_places=2,  # Default for currency
-                        ),
-                    ),
-                )
-            )
+    table = Table(show_header=False, box=None)
+    table.add_column("Key", style="dim")
+    table.add_column("Value")
+    table.add_row("COBOL", cobol)
+    table.add_row("Java", java)
+    table.add_row("Rules", found.dialect)
+    table.add_row("Time", f"{v.seconds * 1000:.0f} ms")
+    if v.answer is Answer.UNKNOWN and v.tried:
+        table.add_row("Tried", f"{v.tried:,} inputs without a difference. This is not a proof")
+    example = found.result(assume_fits).counter_example
+    if example is not None:
+        for name, value in example.inputs.items():
+            table.add_row(name, f"{value:f}")
+        table.add_row("COBOL result", f"{example.output_a:f}")
+        if example.output_b is None:
+            table.add_row("Java result", Text("no number: an exception or an infinity", style="red"))
         else:
-            raise typer.BadParameter(
-                f"Invalid Java variable format: '{part}'. "
-                "Expected 'name' or 'name:min:max'"
-            )
-
-    return result
-
-
-def display_result(
-    result: VerificationResult,
-    cobol_code: str,
-    java_code: str,
-) -> None:
-    """Display verification result with rich formatting."""
-
-    # Determine method suffix
-    if result.method == VerificationMethod.FORMAL:
-        method_suffix = " (Formal Proof)"
-    elif result.method == VerificationMethod.FUZZING:
-        method_suffix = f" (Statistical - {result.fuzzing_iterations // 1000}k checks)"
-    else:
-        method_suffix = ""
-
-    # Header
-    if result.is_unknown:
-        header = Text("⏱️  TIMEOUT - UNKNOWN", style="bold yellow")
-        panel_style = "yellow"
-    elif result.is_equivalent:
-        header = Text(f"✅ EQUIVALENT{method_suffix}", style="bold green")
-        panel_style = "green"
-    else:
-        severity_styles = {
-            Severity.CRITICAL: ("🚨 PENNY DRIFT DETECTED", "bold red", "red"),
-            Severity.WARNING: ("⚠️  MINOR DRIFT DETECTED", "bold yellow", "yellow"),
-            Severity.INFO: ("ℹ️  DIFFERENCE FOUND", "bold blue", "blue"),
-        }
-        text, style, panel_style = severity_styles.get(
-            result.severity, ("❓ UNKNOWN", "bold", "white")
-        )
-        header = Text(f"{text}{method_suffix}", style=style)
-
-    console.print()
-    console.print(Panel(header, expand=False))
-
-    # Code comparison table
-    table = Table(show_header=True, header_style="bold cyan")
-    table.add_column("Language", style="dim", width=8)
-    table.add_column("Code", style="white")
-
-    table.add_row("COBOL", cobol_code)
-    table.add_row("Java", java_code)
-
+            table.add_row("Java result", f"{example.output_b:f}")
+            table.add_row("Difference", Text(f"{example.difference:f}", style="bold red"))
     console.print(table)
-
-    # Verification details
-    details_table = Table(show_header=False, box=None)
-    details_table.add_column("Key", style="dim")
-    details_table.add_column("Value")
-
-    details_table.add_row("Time", f"{result.verification_time_ms:.2f}ms")
-
-    if result.counter_example:
-        ce = result.counter_example
-        details_table.add_row("", "")  # spacer
-        details_table.add_row("Counter-example inputs:", "")
-
-        for var_name, value in ce.inputs.items():
-            details_table.add_row(f"  {var_name}", str(value))
-
-        details_table.add_row("", "")
-        details_table.add_row("COBOL result", str(ce.output_a))
-        details_table.add_row("Java result", str(ce.output_b))
-        details_table.add_row(
-            "Difference",
-            Text(f"{ce.difference} ({ce.difference_cents} cents)", style="bold red"),
-        )
-
+    for note in _notes(found, assume_fits):
+        console.print(f"[dim]{note}[/dim]")
     console.print()
-    console.print(details_table)
-    console.print()
+    return same
+
+
+def _notes(found: Check, assume_fits: bool) -> list[str]:
+    notes = list(found.notes)
+    if found.overflow is not None:
+        if assume_fits:
+            notes.append(f"Assumed: every result fits {found.target}. Some inputs do not.")
+        else:
+            notes.append(
+                f"The result does not fit {found.target}, and COBOL drops what is left over. Wherever "
+                "it fits, the two are proved the same: --assume-fits leaves the other inputs out."
+            )
+    if found.assumed:
+        notes.append(f"No PIC was given for {', '.join(found.assumed)}: read as 9(7)V99.")
+    return notes
+
+
+def _limits(timeout: int, tries: int = 10_000) -> Limits:
+    return Limits(tries=tries, solver_seconds=timeout / 1000)
+
+
+def _fail(what: str, why: object) -> typer.Exit:
+    error_console.print(f"[red]{what}[/red]")
+    error_console.print(str(why), markup=False)
+    return typer.Exit(1)
 
 
 @app.command()
@@ -277,92 +178,42 @@ def check(
     cobol: Annotated[
         str,
         typer.Option(
-            "--cobol",
-            "-c",
-            help="COBOL COMPUTE statement (e.g., 'COMPUTE RES ROUNDED = AMT * 0.22')",
+            "--cobol", "-c", help="COBOL statement, such as 'COMPUTE RES ROUNDED = AMT * 0.22.'"
         ),
     ],
     java: Annotated[
-        str,
-        typer.Option(
-            "--java",
-            "-j",
-            help="Java expression (e.g., 'double res = amt * 0.22;')",
-        ),
+        str, typer.Option("--java", "-j", help="Line of Java, such as 'double res = amt * 0.22;'")
     ],
     cobol_vars: Annotated[
         str,
-        typer.Option(
-            "--cobol-vars",
-            "-cv",
-            help="COBOL variable definitions (e.g., 'AMT:9(5)V99,RATE:9V9(4)')",
-        ),
+        typer.Option("--cobol-vars", "-cv", help="NAME:PIC of each field: 'AMT:9(5)V99,RATE:9V9(4)'"),
     ] = "",
     java_vars: Annotated[
-        str | None,
+        str,
         typer.Option(
             "--java-vars",
             "-jv",
-            help="Java variable constraints (e.g., 'amt:0.01:1000'). Defaults to COBOL vars.",
+            help="name:min:max, for a variable with fewer values than its PIC allows.",
         ),
+    ] = "",
+    dialect: Dialect = GNUCOBOL,
+    assume_fits: AssumeFits = False,
+    java_rounding: JavaRounding = "none",
+    scale: Annotated[
+        int | None,
+        typer.Option("--scale", "-s", help="Decimals of --java-rounding. Those of the COBOL field."),
     ] = None,
-    timeout: Annotated[
-        int,
-        typer.Option(
-            "--timeout",
-            "-t",
-            help="Z3 solver timeout in milliseconds.",
-        ),
-    ] = 10000,
-    rounding_scale: Annotated[
-        int,
-        typer.Option(
-            "--scale",
-            "-s",
-            help="Decimal scale for Java rounding (default 2 for currency).",
-        ),
-    ] = 2,
-    java_rounding: Annotated[
-        str,
-        typer.Option(
-            "--java-rounding",
-            "-jr",
-            help="Java rounding mode: 'none', 'down' (truncate), 'half_up'. Default: 'down'",
-        ),
-    ] = "down",
-    debug: Annotated[
-        bool,
-        typer.Option(
-            "--debug",
-            "-d",
-            help="Show Z3 S-expressions and debug information.",
-        ),
+    fix: Annotated[
+        bool, typer.Option("--fix", help="When they differ, print a line of Java that is proved.")
     ] = False,
-    discrete: Annotated[
-        bool,
-        typer.Option(
-            "--discrete",
-            help="Constrain inputs to valid COBOL discrete values (slower). "
-            "Without this, counter-examples may include non-COBOL values.",
-        ),
-    ] = False,
-    hybrid: Annotated[
-        bool,
-        typer.Option(
-            "--hybrid",
-            help="Use hybrid verification: Z3 formal proof with fuzzing fallback. "
-            "Never times out - falls back to Monte Carlo testing if Z3 is slow.",
-        ),
-    ] = False,
-    fuzzing_iterations: Annotated[
-        int,
-        typer.Option(
-            "--fuzzing-iterations",
-            help="Number of random tests for fuzzing fallback (default 100k).",
-        ),
-    ] = 100_000,
+    timeout: Timeout = 2000,
+    fuzzing_iterations: Tries = 10_000,
+    hybrid: NoEffect = False,
+    discrete: NoEffect = False,
 ) -> None:
-    """Compare COBOL and Java expressions for penny drift.
+    """Compare a COBOL statement with a line of Java, on every value the fields can hold.
+
+    Exits with 0 only if the two are proved the same.
 
     Example:
         verify-cbl check \\
@@ -370,309 +221,137 @@ def check(
             --cobol-vars "AMOUNT:9(5)V99,RESULT:9(7)V99" \\
             --java "double result = amount * 0.22;"
     """
-    # Parse COBOL
-    cobol_symbols = SymbolTable()
     try:
-        parse_cobol_vars(cobol_vars, cobol_symbols)
-    except typer.BadParameter as e:
-        error_console.print(f"[red]Error parsing COBOL variables:[/red] {e}")
-        raise typer.Exit(1) from e
+        found = check_statement(
+            cobol,
+            java,
+            cobol_vars,
+            ranges=ranges_from(java_vars),
+            dialect=dialect,
+            java_rounding=java_rounding,
+            java_scale=scale,
+            limits=_limits(timeout, fuzzing_iterations),
+        )
+    except UNREAD as e:
+        raise _fail("Not compared, because a side is not read:", e) from e
+    if show_check(found, cobol, java, assume_fits):
+        return
+    if fix:
+        _print_fix(cobol, cobol_vars, dialect, drop_digits=not assume_fits)
+    raise typer.Exit(1)
 
-    cobol_parser = CobolComputeParser(cobol_symbols, auto_declare=True)
+
+def _print_fix(cobol: str, cobol_vars: str, dialect: str, drop_digits: bool) -> None:
     try:
-        cobol_result = cobol_parser.parse(cobol)
-        cobol_expr = cobol_result.expression
-    except CobolParseError as e:
-        error_console.print(f"[red]Error parsing COBOL:[/red] {e}")
-        raise typer.Exit(1) from e
+        written = write_java(cobol, fields_from(cobol_vars), dialect=dialect, drop_digits=drop_digits)
+    except UNREAD as e:
+        console.print(f"No line of Java to propose: {e}", markup=False)
+        return
+    if written is None:
+        console.print("No line of Java was proved for this statement.")
+        return
+    console.print("[green]This line is proved the same:[/green]")
+    console.print(written.java, markup=False, highlight=False, soft_wrap=True)
 
-    # Build shared inputs first (we need them for Java symbol table)
-    shared_inputs = parse_java_vars(
-        java_vars, cobol_symbols, use_discrete=discrete
-    )
 
-    # Build Java symbol table from shared inputs
-    # Map both lowercase and uppercase names to uppercase Variables
-    # so Java expressions work regardless of case
-    from verify_cbl.parsers import JavaSymbolTable, JavaVariableInfo
-
-    java_numeric_type = NumericType.DECIMAL
-    java_symbols = JavaSymbolTable(default_type=java_numeric_type)
-    for var in shared_inputs:
-        # Define with uppercase name (to match Z3 vars)
-        java_symbols.define(
-            var.name,  # uppercase
-            type_=java_numeric_type,
-            min_value=Decimal("0.01"),
-            max_value=Decimal("100.00"),
-        )
-        # Also define lowercase version pointing to same name
-        if var.name.lower() != var.name:
-            # Create a JavaVariableInfo that will produce the uppercase name
-            lower_info = JavaVariableInfo(
-                name=var.name,  # Use uppercase name in the Variable
-                type_=java_numeric_type,
-                min_value=Decimal("0.01"),
-                max_value=Decimal("100.00"),
-            )
-            # Store under lowercase key
-            java_symbols._variables[var.name.lower()] = lower_info
-
-    # Parse Java
-    java_parser = JavaMathParser(
-        symbol_table=java_symbols,
-        default_type=java_numeric_type,
-        auto_declare=False,  # Don't auto-declare, use our symbol table
-    )
+@app.command(name="write")
+def write(
+    cobol: Annotated[str, typer.Argument(help="COBOL statement with one result.")],
+    cobol_vars: Annotated[
+        str, typer.Option("--cobol-vars", "-cv", help="NAME:PIC of each field.")
+    ] = "",
+    dialect: Dialect = GNUCOBOL,
+    assume_fits: AssumeFits = False,
+) -> None:
+    """Write the line of Java for a COBOL statement, and print it only if it is proved."""
     try:
-        # Rounding to assume when the line itself does not round
-        rounding_modes = {
-            "none": None,
-            "down": RoundingMode.DOWN,
-            "half_up": RoundingMode.HALF_UP,
-            "floor": RoundingMode.FLOOR,
-            "ceil": RoundingMode.CEILING,
-        }
+        written = write_java(cobol, cobol_vars, dialect=dialect, drop_digits=not assume_fits)
+    except UNREAD as e:
+        raise _fail("Not written:", e) from e
+    if written is None:
+        raise _fail("Not written:", "no line was proved for this statement")
+    console.print(written.java, markup=False, highlight=False, soft_wrap=True)
+    for note in _notes(written.check, True):
+        error_console.print(f"[dim]{note}[/dim]")
 
-        reading = read_java(java, rounding_modes.get(java_rounding.lower()), rounding_scale)
-        java_expr = java_parser.parse(reading.code).expression
-        if reading.rounding is not None:
-            from verify_cbl.ir import RoundingOp
 
-            java_expr = RoundingOp(
-                operand=java_expr,
-                scale=reading.scale,
-                mode=reading.rounding,
-            )
+@app.command(name="check-method")
+def check_method(
+    cobol_file: Annotated[Path, typer.Option("--cobol", "-c", exists=True, help="COBOL source.")],
+    java_file: Annotated[Path, typer.Option("--java", "-j", exists=True, help="Java class.")],
+    method: Annotated[str, typer.Option("--method", "-m", help="Name of the Java method.")],
+    paragraph: Annotated[
+        str | None, typer.Option("--paragraph", "-p", help="COBOL paragraph. The first one if left out.")
+    ] = None,
+    result: Annotated[
+        str | None,
+        typer.Option("--result", "-r", help="COBOL field to compare, when the names do not say it."),
+    ] = None,
+    java_vars: Annotated[
+        str, typer.Option("--java-vars", "-jv", help="name:min:max, as in check.")
+    ] = "",
+    dialect: Dialect = GNUCOBOL,
+    assume_fits: AssumeFits = False,
+    timeout: Timeout = 2000,
+) -> None:
+    """Compare a whole COBOL paragraph with a Java method, with their IF and their steps.
 
-    except JavaParseError as e:
-        error_console.print(f"[red]Error parsing Java:[/red] {e}")
-        raise typer.Exit(1) from e
-
-    # Verify - use hybrid verifier if requested
-    if hybrid:
-        from verify_cbl.engine import HybridConfig
-        config = HybridConfig(
-            z3_timeout_ms=min(timeout, 2000),  # Cap Z3 timeout for hybrid mode
-            fuzzing_iterations=fuzzing_iterations,
+    Example:
+        verify-cbl check-method --cobol tax.cbl --paragraph CALC-TAX \\
+            --java Tax.java --method calculateTax
+    """
+    try:
+        found = check_paragraph(
+            cobol_file.read_text(encoding="utf-8", errors="replace"),
+            java_file.read_text(encoding="utf-8", errors="replace"),
+            method,
+            paragraph=paragraph,
+            field_name=result,
+            ranges=ranges_from(java_vars),
+            dialect=dialect,
+            limits=_limits(timeout),
         )
-        engine = HybridEngine(config)
-    else:
-        engine = SymbolicEngine(timeout_ms=timeout, debug=debug)
-
-    result = engine.verify_equivalence(
-        expr_a=cobol_expr,
-        expr_b=java_expr,
-        shared_inputs=shared_inputs,
-    )
-
-    # Display result
-    display_result(result, cobol, java)
-
-    # Show hybrid mode info
-    if hybrid and result.method == VerificationMethod.FUZZING:
-        console.print()
-        console.print(
-            "[yellow]Note: Z3 timed out. Switched to fuzzing with "
-            f"{fuzzing_iterations:,} random inputs.[/yellow]"
-        )
-
-    # Display debug info if requested
-    if debug:
-        console.print()
-        console.print(Panel("[bold cyan]Z3 Debug Information[/bold cyan]", expand=False))
-        debug_info = engine.debug_info
-        if debug_info:
-            console.print("[dim]Expression A (Z3):[/dim]")
-            console.print(f"  {debug_info.get('expr_a_z3', 'N/A')}")
-            console.print("[dim]Expression B (Z3):[/dim]")
-            console.print(f"  {debug_info.get('expr_b_z3', 'N/A')}")
-            console.print("[dim]Real A (for comparison):[/dim]")
-            console.print(f"  {debug_info.get('real_a_z3', 'N/A')}")
-            console.print("[dim]Real B (for comparison):[/dim]")
-            console.print(f"  {debug_info.get('real_b_z3', 'N/A')}")
-            console.print()
-            console.print("[dim]Solver S-expression:[/dim]")
-            console.print(f"[green]{debug_info.get('solver_sexpr', 'N/A')}[/green]")
-        console.print()
-
-    # Exit code: 0 if equivalent, 1 if drift detected
-    if not result.is_equivalent:
+    except UNREAD as e:
+        raise _fail("Not compared, because a side is not read:", e) from e
+    side = f"{cobol_file.name}, {paragraph or 'first paragraph'}, {found.target}"
+    if not show_check(found, side, f"{java_file.name}, {method}", assume_fits):
         raise typer.Exit(1)
 
 
 @app.command()
 def demo() -> None:
-    """Run demonstration scenarios showing penny drift detection.
-
-    This command runs several pre-configured scenarios that demonstrate
-    how COBOL and Java can produce different results due to:
-
-    1. Different rounding modes (ROUNDED vs truncation)
-    2. Division by repeating decimals (1/3, 1/7)
-
-    These scenarios build expressions directly (like the test suite) to
-    ensure fast Z3 solving with known-good counterexamples.
-    """
-    from verify_cbl.ir import Constant
-
-    console.print()
-    console.print(
-        Panel.fit(
-            "[bold cyan]verify-cbl Demo[/bold cyan]\n"
-            "Demonstrating penny drift detection between COBOL and Java",
-            border_style="cyan",
-        )
-    )
-
-    # Scenario 1: Division by 3
-    console.print()
-    console.print("[bold]Scenario 1: Division by 3 - Rounding Difference[/bold]")
-    console.print("[dim]COBOL ROUNDED (HALF_UP) vs Java truncation (DOWN)[/dim]")
-    console.print()
-
-    try:
-        amount = Variable(
-            name="amount",
-            type_=NumericType.DECIMAL,
-            constraints=(
-                RangeConstraint(
-                    min_value=Decimal("0.01"),
-                    max_value=Decimal("100.00"),
-                    decimal_places=2,  # COBOL PIC V99 precision
-                ),
-            ),
-        )
-
-        # COBOL: amount / 3 with HALF_UP rounding
-        cobol_expr = (amount / Constant(value=Decimal("3"))).round(
-            2, RoundingMode.HALF_UP
-        )
-
-        # Java: amount / 3 with truncation (DOWN)
-        java_expr = (amount / Constant(value=Decimal("3"))).round(
-            2, RoundingMode.DOWN
-        )
-
-        engine = SymbolicEngine(timeout_ms=10000)
-        result = engine.verify_equivalence(
-            expr_a=cobol_expr,
-            expr_b=java_expr,
-            shared_inputs=[amount],
-        )
-
-        display_result(
-            result,
-            "COMPUTE RESULT ROUNDED = AMOUNT / 3.",
-            "double result = amount / 3.0;",
-        )
-    except Exception as e:
-        error_console.print(f"[red]Error:[/red] {e}")
-
-    console.print("[dim]" + "-" * 60 + "[/dim]")
-
-    # Scenario 2: Division by 7
-    console.print()
-    console.print("[bold]Scenario 2: Division by 7[/bold]")
-    console.print("[dim]1/7 = 0.142857... causes rounding differences[/dim]")
-    console.print()
-
-    try:
-        amount2 = Variable(
-            name="amount",
-            type_=NumericType.DECIMAL,
-            constraints=(
-                RangeConstraint(
-                    min_value=Decimal("0.01"),
-                    max_value=Decimal("100.00"),
-                    decimal_places=2,  # COBOL PIC V99 precision
-                ),
-            ),
-        )
-
-        cobol_expr2 = (amount2 / Constant(value=Decimal("7"))).round(
-            2, RoundingMode.HALF_UP
-        )
-        java_expr2 = (amount2 / Constant(value=Decimal("7"))).round(
-            2, RoundingMode.DOWN
-        )
-
-        engine2 = SymbolicEngine(timeout_ms=10000)
-        result2 = engine2.verify_equivalence(
-            expr_a=cobol_expr2,
-            expr_b=java_expr2,
-            shared_inputs=[amount2],
-        )
-
-        display_result(
-            result2,
-            "COMPUTE TAX ROUNDED = AMOUNT / 7.",
-            "double tax = amount / 7.0;",
-        )
-    except Exception as e:
-        error_console.print(f"[red]Error:[/red] {e}")
-
-    console.print("[dim]" + "-" * 60 + "[/dim]")
-
-    # Scenario 3: Complex expression
-    console.print()
-    console.print("[bold]Scenario 3: Complex Expression with Division[/bold]")
-    console.print("[dim](PRICE * QTY) / 11 shows compound rounding effects[/dim]")
-    console.print()
-
-    try:
-        price = Variable(
-            name="price",
-            type_=NumericType.DECIMAL,
-            constraints=(
-                RangeConstraint(
-                    min_value=Decimal("1.00"),
-                    max_value=Decimal("50.00"),
-                    decimal_places=2,  # COBOL PIC V99 precision
-                ),
-            ),
-        )
-        qty = Variable(
-            name="qty",
-            type_=NumericType.DECIMAL,
-            constraints=(
-                RangeConstraint(
-                    min_value=Decimal("1"),
-                    max_value=Decimal("10"),
-                    decimal_places=0,  # Integer quantity
-                ),
-            ),
-        )
-
-        cobol_expr3 = ((price * qty) / Constant(value=Decimal("11"))).round(
-            2, RoundingMode.HALF_UP
-        )
-        java_expr3 = ((price * qty) / Constant(value=Decimal("11"))).round(
-            2, RoundingMode.DOWN
-        )
-
-        engine3 = SymbolicEngine(timeout_ms=10000)
-        result3 = engine3.verify_equivalence(
-            expr_a=cobol_expr3,
-            expr_b=java_expr3,
-            shared_inputs=[price, qty],
-        )
-
-        display_result(
-            result3,
-            "COMPUTE TOTAL ROUNDED = (PRICE * QTY) / 11.",
-            "double total = (price * qty) / 11.0;",
-        )
-    except Exception as e:
-        error_console.print(f"[red]Error:[/red] {e}")
-
-    console.print("[dim]" + "-" * 60 + "[/dim]")
-
-    console.print()
-    console.print(
-        "[bold green]Demo complete![/bold green] "
-        "Use 'verify-cbl check' to analyze your own code."
-    )
+    """Four lines of Java that look right, and where they are not."""
+    fields = "AMOUNT:9(5)V99,TAX:9(5)V99,COUNT:9(3)"
+    tax = "COMPUTE TAX ROUNDED = AMOUNT * 0.22."
+    share = "COMPUTE TAX ROUNDED = AMOUNT / COUNT * 0.22."
+    examples = [
+        (
+            "Java that cuts what COBOL rounds",
+            tax,
+            'BigDecimal tax = amount.multiply(new BigDecimal("0.22")).setScale(2, RoundingMode.DOWN);',
+        ),
+        (
+            "A double, rounded in the usual way",
+            tax,
+            "double tax = Math.round(amount * 0.22 * 100.0) / 100.0;",
+        ),
+        (
+            "Twenty decimals in the middle, rounded: right on almost every input",
+            share,
+            "BigDecimal tax = amount.divide(count, 20, RoundingMode.HALF_UP)"
+            '.multiply(new BigDecimal("0.22")).setScale(2, RoundingMode.HALF_UP);',
+        ),
+        (
+            "The same, cut in the middle",
+            share,
+            "BigDecimal tax = amount.divide(count, 40, RoundingMode.DOWN)"
+            '.multiply(new BigDecimal("0.22")).setScale(2, RoundingMode.HALF_UP);',
+        ),
+    ]
+    for title, cobol, java in examples:
+        console.print(f"[bold]{title}[/bold]")
+        show_check(check_statement(cobol, java, fields), cobol, java, assume_fits=True)
+    console.print("Use [cyan]verify-cbl check[/cyan] on your own lines.")
 
 
 @app.command()
@@ -762,605 +441,134 @@ def scan(
 
 @app.command(name="verify-file")
 def verify_file(
-    cobol_file: Annotated[
-        str,
-        typer.Option(
-            "--cobol",
-            "-c",
-            help="Path to COBOL source file.",
-        ),
-    ],
+    cobol_file: Annotated[Path, typer.Option("--cobol", "-c", help="COBOL source.")],
     java_file: Annotated[
-        str,
-        typer.Option(
-            "--java",
-            "-j",
-            help="Path to Java source file with @VERIFY-COBOL annotations.",
-        ),
+        Path, typer.Option("--java", "-j", help="Java source with @VERIFY-COBOL comments.")
     ],
-    timeout: Annotated[
-        int,
-        typer.Option(
-            "--timeout",
-            "-t",
-            help="Z3 solver timeout in milliseconds.",
-        ),
-    ] = 10000,
-    java_rounding: Annotated[
-        str,
-        typer.Option(
-            "--java-rounding",
-            "-jr",
-            help="Java rounding mode: 'none', 'down' (truncate), 'half_up'. Default: 'down'",
-        ),
-    ] = "down",
-    debug: Annotated[
-        bool,
-        typer.Option(
-            "--debug",
-            "-d",
-            help="Show Z3 S-expressions and debug information.",
-        ),
-    ] = False,
-    discrete: Annotated[
-        bool,
-        typer.Option(
-            "--discrete",
-            help="Constrain inputs to valid COBOL discrete values (slower but more precise). "
-            "Without this flag, inputs are continuous Real values which is faster.",
-        ),
-    ] = False,
-    hybrid: Annotated[
-        bool,
-        typer.Option(
-            "--hybrid",
-            help="Use hybrid verification: Z3 with fuzzing fallback. Never times out.",
-        ),
-    ] = True,  # Default to hybrid for file verification
-    fuzzing_iterations: Annotated[
-        int,
-        typer.Option(
-            "--fuzzing-iterations",
-            help="Number of random tests for fuzzing fallback.",
-        ),
-    ] = 100_000,
+    dialect: Dialect = GNUCOBOL,
+    assume_fits: AssumeFits = False,
+    java_rounding: JavaRounding = "none",
+    timeout: Timeout = 2000,
+    fuzzing_iterations: Tries = 10_000,
+    hybrid: NoEffect = False,
+    discrete: NoEffect = False,
 ) -> None:
-    """Verify COBOL and Java files using @VERIFY-COBOL annotations.
+    """Compare each Java line that follows a @VERIFY-COBOL comment with that statement.
 
-    This command scans the COBOL file for variable definitions,
-    then finds @VERIFY-COBOL annotations in the Java file and
-    verifies each linked COBOL/Java expression pair.
-
-    Java Annotation Format:
+    Java:
         // @VERIFY-COBOL: COMPUTE RESULT ROUNDED = AMOUNT * 0.22.
-        BigDecimal result = amount.multiply(rate);
+        BigDecimal result = amount.multiply(rate).setScale(2, RoundingMode.HALF_UP);
 
-    Example:
-        verify-cbl verify-file --cobol legacy.cbl --java modern/Calculator.java
+    The PIC of the fields comes from the COBOL file. Exits with 0 only if every pair is proved.
     """
-    from pathlib import Path
-
     from verify_cbl.scanners import DataDivisionScanner, JavaAnnotationScanner
 
-    # Check files exist
-    cobol_path = Path(cobol_file)
-    java_path = Path(java_file)
-
-    if not cobol_path.exists():
-        error_console.print(f"[red]Error:[/red] COBOL file not found: {cobol_file}")
-        raise typer.Exit(1)
-
-    if not java_path.exists():
-        error_console.print(f"[red]Error:[/red] Java file not found: {java_file}")
-        raise typer.Exit(1)
-
-    console.print()
-    console.print(
-        Panel.fit(
-            "[bold cyan]File-based Verification[/bold cyan]\n"
-            f"COBOL: {cobol_file}\n"
-            f"Java:  {java_file}",
-            border_style="cyan",
-        )
-    )
-
-    # Scan COBOL file for variables
-    cobol_scanner = DataDivisionScanner()
-    cobol_result = cobol_scanner.scan_file(cobol_file)
-
-    if cobol_result.errors:
-        console.print()
-        console.print("[yellow]COBOL scan warnings:[/yellow]")
-        for error in cobol_result.errors:
-            console.print(f"  {error}")
-
-    console.print()
-    console.print(
-        f"[dim]Found {len(cobol_result.variables)} COBOL variables.[/dim]"
-    )
-
-    # Scan Java file for annotations
-    java_scanner = JavaAnnotationScanner()
-    annotations = java_scanner.scan_file(java_file)
-
-    if not annotations:
-        console.print()
-        console.print(
-            "[yellow]No @VERIFY-COBOL annotations found in Java file.[/yellow]"
-        )
-        console.print()
-        console.print("[dim]Add annotations like:[/dim]")
-        console.print(
-            "[cyan]// @VERIFY-COBOL: COMPUTE RESULT ROUNDED = AMOUNT * 0.22.[/cyan]"
-        )
+    for path in (cobol_file, java_file):
+        if not path.exists():
+            raise _fail("File not found:", path)
+    scanned = DataDivisionScanner().scan_file(str(cobol_file))
+    for error in scanned.errors:
+        console.print(f"[yellow]{error}[/yellow]")
+    pairs = JavaAnnotationScanner().scan_file(str(java_file))
+    if not pairs:
+        console.print("[yellow]No @VERIFY-COBOL comments in the Java file.[/yellow] Write them like:")
+        console.print("// @VERIFY-COBOL: COMPUTE RESULT ROUNDED = AMOUNT * 0.22.")
         raise typer.Exit(0)
 
-    console.print(f"[dim]Found {len(annotations)} verification annotations.[/dim]")
-    console.print()
-
-    # Process each annotation
-    rounding_modes = {
-        "none": None,
-        "down": RoundingMode.DOWN,
-        "half_up": RoundingMode.HALF_UP,
-        "floor": RoundingMode.FLOOR,
-        "ceil": RoundingMode.CEILING,
-    }
-    rounding_mode = rounding_modes.get(java_rounding.lower())
-
-    passed = 0
-    failed = 0
-    errors = 0
-
-    for i, annotation in enumerate(annotations, 1):
-        console.print(f"[bold]Annotation {i} (line {annotation.line_number}):[/bold]")
-        console.print(f"  COBOL: [cyan]{annotation.cobol_statement}[/cyan]")
-
-        if annotation.java_expression:
-            console.print(f"  Java:  [cyan]{annotation.java_expression}[/cyan]")
-        else:
-            console.print("  Java:  [yellow]<not found>[/yellow]")
-
-        # Parse and verify
+    fields = fields_of(scanned.symbol_table)
+    passed = failed = undecided = 0
+    for pair in pairs:
+        console.print(f"[bold]Line {pair.line_number}[/bold]")
+        if not pair.java_expression:
+            console.print("[yellow]SKIPPED: no Java follows this comment[/yellow]")
+            undecided += 1
+            continue
         try:
-            # Parse COBOL
-            cobol_parser = CobolComputeParser(
-                cobol_result.symbol_table, auto_declare=True
+            found = check_statement(
+                pair.cobol_statement,
+                pair.java_expression,
+                fields,
+                dialect=dialect,
+                java_rounding=java_rounding,
+                guess=False,
+                limits=_limits(timeout, fuzzing_iterations),
             )
-            cobol_stmt = cobol_parser.parse(annotation.cobol_statement)
-            cobol_expr = cobol_stmt.expression
+        except UNREAD as e:
+            console.print("[red]ERROR, not read:[/red]", end=" ")
+            console.print(str(e), markup=False)
+            undecided += 1
+            continue
+        if show_check(found, pair.cobol_statement, pair.java_expression, assume_fits):
+            passed += 1
+        elif (found.verdict if assume_fits else found.shown).answer is Answer.DIFFERENT:
+            failed += 1
+        else:
+            undecided += 1
 
-            # Extract variable names used in this COBOL statement
-            cobol_upper = annotation.cobol_statement.upper()
-            used_vars = set()
-            for var in cobol_result.symbol_table.all_variables():
-                # Check if variable name appears in the statement
-                if var.name.upper() in cobol_upper:
-                    used_vars.add(var.name.upper())
-
-            # Build shared inputs only for variables used in this expression
-            # Map: WS-GROSS-PAY (COBOL) -> grossPay (Java)
-            shared_inputs = []
-            name_mapping: dict[str, str] = {}  # java_name -> cobol_name
-
-            for var in cobol_result.symbol_table.all_variables():
-                # Only include variables that appear in the COBOL statement
-                if var.name.upper() not in used_vars:
-                    continue
-
-                var_info = cobol_result.symbol_table._variables.get(var.name.upper())
-                # Only use discrete step constraint if --discrete flag is set
-                decimal_places = var_info.decimal_digits if (var_info and discrete) else None
-
-                # Create shared variable with COBOL name (uppercase)
-                shared_var = Variable(
-                    name=var.name,
-                    type_=NumericType.DECIMAL,
-                    constraints=(
-                        RangeConstraint(
-                            min_value=Decimal("0.01"),
-                            max_value=Decimal("100.00"),
-                            decimal_places=decimal_places,
-                        ),
-                    ),
-                )
-                shared_inputs.append(shared_var)
-
-                # Map Java name to COBOL name
-                java_name = cobol_to_java_name(var.name)
-                name_mapping[java_name] = var.name
-
-            # Parse Java (if we have an expression)
-            if annotation.java_expression:
-                # Build Java symbol table with both COBOL and Java names
-                java_symbols = JavaSymbolTable(default_type=NumericType.DECIMAL)
-
-                # Define COBOL names
-                for var in shared_inputs:
-                    java_symbols.define(
-                        var.name,
-                        type_=NumericType.DECIMAL,
-                        min_value=Decimal("0.01"),
-                        max_value=Decimal("100.00"),
-                    )
-                    # Also lowercase COBOL name
-                    if var.name.lower() != var.name:
-                        lower_info = JavaVariableInfo(
-                            name=var.name,  # Use COBOL name in Variable
-                            type_=NumericType.DECIMAL,
-                            min_value=Decimal("0.01"),
-                            max_value=Decimal("100.00"),
-                        )
-                        java_symbols._variables[var.name.lower()] = lower_info
-
-                # Also define Java-style names pointing to same COBOL Variables
-                for java_name, cobol_name in name_mapping.items():
-                    java_info = JavaVariableInfo(
-                        name=cobol_name,  # Use COBOL name for Z3 variable
-                        type_=NumericType.DECIMAL,
-                        min_value=Decimal("0.01"),
-                        max_value=Decimal("100.00"),
-                    )
-                    java_symbols._variables[java_name] = java_info
-
-                reading = read_java(annotation.java_expression, rounding_mode)
-                java_parser = JavaMathParser(
-                    symbol_table=java_symbols,
-                    default_type=NumericType.DECIMAL,
-                    auto_declare=True,  # Auto-declare Java variables not in COBOL
-                )
-                java_expr = java_parser.parse(reading.code).expression
-
-                # Apply rounding
-                if reading.rounding is not None:
-                    from verify_cbl.ir import RoundingOp
-
-                    java_expr = RoundingOp(
-                        operand=java_expr,
-                        scale=reading.scale,
-                        mode=reading.rounding,
-                    )
-
-                # Verify - use hybrid verifier if requested (default)
-                if hybrid:
-                    from verify_cbl.engine import HybridConfig
-                    h_config = HybridConfig(
-                        z3_timeout_ms=min(timeout, 2000),
-                        fuzzing_iterations=fuzzing_iterations,
-                    )
-                    engine = HybridEngine(h_config)
-                else:
-                    engine = SymbolicEngine(timeout_ms=timeout, debug=debug)
-
-                result = engine.verify_equivalence(
-                    expr_a=cobol_expr,
-                    expr_b=java_expr,
-                    shared_inputs=shared_inputs,
-                )
-
-                # Determine method suffix for display
-                method_suffix = ""
-                if result.method == VerificationMethod.FORMAL:
-                    method_suffix = " (Formal)"
-                elif result.method == VerificationMethod.FUZZING:
-                    method_suffix = f" (Fuzz {result.fuzzing_iterations // 1000}k)"
-
-                # Display result
-                if result.is_unknown:
-                    console.print("  Result: [yellow]TIMEOUT[/yellow]")
-                    errors += 1
-                elif result.is_equivalent:
-                    console.print(f"  Result: [green]EQUIVALENT{method_suffix}[/green]")
-                    passed += 1
-                else:
-                    console.print(f"  Result: [red]PENNY DRIFT DETECTED{method_suffix}[/red]")
-                    if result.counter_example:
-                        ce = result.counter_example
-                        inputs_str = ", ".join(
-                            f"{k}={v}" for k, v in ce.inputs.items()
-                        )
-                        console.print(f"    Inputs: {inputs_str}")
-                        console.print(f"    COBOL: {ce.output_a}, Java: {ce.output_b}")
-                        console.print(f"    Drift: {ce.difference}")
-                    failed += 1
-            else:
-                console.print("  Result: [yellow]SKIPPED (no Java expression)[/yellow]")
-                errors += 1
-
-        except Exception as e:
-            console.print(f"  Result: [red]ERROR: {e}[/red]")
-            errors += 1
-
-        console.print()
-
-    # Summary
-    console.print("[dim]" + "-" * 60 + "[/dim]")
-    console.print()
     console.print("[bold]Summary:[/bold]")
     console.print(f"  [green]Passed:[/green] {passed}")
     console.print(f"  [red]Failed:[/red] {failed}")
-    console.print(f"  [yellow]Errors/Skipped:[/yellow] {errors}")
-    console.print()
-
-    if failed > 0:
+    console.print(f"  [yellow]Not decided or not read:[/yellow] {undecided}")
+    if failed or undecided:
         raise typer.Exit(1)
 
 
 @app.command()
 def info() -> None:
-    """Show information about the verification engine."""
-    console.print()
-    console.print(
-        Panel.fit(
-            f"[bold cyan]verify-cbl[/bold cyan] v{__version__}\n"
-            "Hybrid verification for COBOL to Java migration\n\n"
-            "[dim]Powered by Z3 SMT Solver + Monte Carlo Fuzzing[/dim]",
-            border_style="cyan",
-        )
-    )
-
-    table = Table(show_header=True, header_style="bold")
-    table.add_column("Feature", style="cyan")
-    table.add_column("Status")
-
-    table.add_row("COBOL COMPUTE Parser", "✅ Supported")
-    table.add_row("Java Expression Parser", "✅ Supported")
-    table.add_row("DATA DIVISION Scanner", "✅ Auto-extract variables")
-    table.add_row("@VERIFY-COBOL Annotations", "✅ Link Java to COBOL")
-    table.add_row("ROUNDED keyword", "✅ Maps to HALF_UP")
-    table.add_row("PIC clause parsing", "✅ 9(n)V9(m), S9(n)")
-    table.add_row("DECIMAL (exact) arithmetic", "✅ Z3 Real")
-    table.add_row("FLOAT64 (IEEE 754)", "✅ Z3 Float64")
-    table.add_row("Rounding modes", "✅ HALF_UP, DOWN, FLOOR, CEIL")
-    table.add_row("Discrete precision constraints", "✅ Valid COBOL values only")
-    table.add_row("Z3 Formal Verification", "✅ Mathematical proof")
-    table.add_row("Monte Carlo Fuzzing", "✅ 100k random tests fallback")
-    table.add_row("Hybrid Engine", "✅ Never times out")
-    table.add_row("Counter-example generation", "✅ Automatic")
-    table.add_row("Neuro-Symbolic Agent", "✅ Self-correcting LLM translation")
-    table.add_row("Ollama Integration", "✅ Local LLM (DeepSeek, Qwen, etc.)")
-    table.add_row("MOVE statement", "✅ Supported")
-    table.add_row("IF/ELSE statement", "✅ Supported")
-    table.add_row("Batch verification", "✅ JSON, CSV, PDF output")
-    table.add_row("Business impact calculator", "✅ EUR risk estimation")
-    table.add_row("COBOL/Java compare", "✅ Auto-match + fix suggestions")
-    table.add_row("Docker support", "✅ On-premise deployment")
-    table.add_row("Git pre-commit hooks", "✅ CI/CD integration")
-
+    """Show what this version reads and proves."""
+    console.print(f"[bold cyan]verify-cbl[/bold cyan] {__version__}")
+    table = Table(show_header=False, box=None)
+    for row in (
+        ("COBOL", "COMPUTE, ADD, SUBTRACT, MULTIPLY, DIVIDE, MOVE, IF, EVALUATE, PERFORM"),
+        ("Rounding", "the seven modes of ROUNDED MODE that Java has too, and ON SIZE ERROR"),
+        ("Java", "BigDecimal, double, int and long, if and else, local variables"),
+        ("Rules", ", ".join(DIALECTS)),
+        ("Proof", "algebra, then every input when they are few enough, then Z3"),
+        ("Models", "ollama, openai, anthropic, or a fixed rule"),
+    ):
+        table.add_row(*row)
     console.print(table)
-    console.print()
 
 
 @app.command()
 def batch(
-    input_file: Annotated[
-        str,
-        typer.Argument(help="Input file with COBOL statements (one per line) or .cbl file."),
-    ],
-    output: Annotated[
-        str,
-        typer.Option(
-            "--output", "-o",
-            help="Output file for results (JSON format).",
-        ),
-    ] = "verification_report.json",
+    input_file: Annotated[Path, typer.Argument(help="A COBOL source, or a file of statements.")],
+    output: Annotated[Path, typer.Option("--output", "-o", help="Report to write.")] = Path(
+        "verification_report.json"
+    ),
     format_: Annotated[
-        str,
-        typer.Option(
-            "--format", "-f",
-            help="Output format: json, csv, or summary.",
-        ),
+        str, typer.Option("--format", "-f", help="json, csv, pdf or summary.")
     ] = "json",
-    timeout: Annotated[
-        int,
-        typer.Option(
-            "--timeout", "-t",
-            help="Z3 timeout per statement in milliseconds.",
-        ),
-    ] = 2000,
-    transactions: Annotated[
-        int,
-        typer.Option(
-            "--transactions",
-            help="Number of annual transactions for business impact calculation.",
-        ),
-    ] = 1_000_000,
+    timeout: Timeout = 2000,
 ) -> None:
-    """Batch verify multiple COBOL statements.
+    """Look for the statements where a translation can go wrong, before any Java is written.
 
-    Reads COBOL statements from a file and verifies each one,
-    producing a JSON report with results and business impact analysis.
-
-    Example:
-        verify-cbl batch statements.txt -o report.json
-        verify-cbl batch payroll.cbl -o report.json --transactions 5000000
+    For each COMPUTE and MOVE: whether rounding matters, whether the result can be too long for its
+    field, whether GnuCOBOL and IBM give different amounts, and a line of Java that is proved.
     """
-    import json
-    import re
-    from pathlib import Path
-    from datetime import datetime
+    from verify_cbl.audit import audit_source, write_report
 
-    from verify_cbl.engine.hybrid import HybridConfig, HybridEngine
-    from verify_cbl.parsers import CobolComputeParser, SymbolTable, MoveStatement, ComputeStatement
-    from verify_cbl.ir import RoundingMode, RoundingOp
-
-    input_path = Path(input_file)
-    if not input_path.exists():
-        error_console.print(f"[red]Error: File not found: {input_file}[/red]")
-        raise typer.Exit(1)
-
-    console.print(f"\n[bold cyan]verify-cbl batch verification[/bold cyan]")
-    console.print(f"Input: {input_file}")
-    console.print(f"Output: {output}")
-    console.print()
-
-    # Read and parse statements
-    content = input_path.read_text()
-    statements = []
-
-    # Extract COMPUTE and MOVE statements
-    move_pattern = re.compile(
-        r'MOVE\s+[\w.-]+\s+TO\s+[\w-]+\.',
-        re.IGNORECASE | re.MULTILINE
-    )
-
-    for text, _ in find_computes(content):
-        statements.append(('COMPUTE', text))
-    for match in move_pattern.finditer(content):
-        statements.append(('MOVE', match.group().strip()))
-
-    if not statements:
-        error_console.print("[yellow]Warning: No COMPUTE or MOVE statements found.[/yellow]")
-        raise typer.Exit(0)
-
-    console.print(f"Found [bold]{len(statements)}[/bold] statements to verify")
-    console.print()
-
-    # Setup engine
-    config = HybridConfig(z3_timeout_ms=timeout, fuzzing_iterations=50000)
-    engine = HybridEngine(config)
-    symbols = SymbolTable()
-    parser = CobolComputeParser(symbols, auto_declare=True)
-
-    results = []
-    total_drift_risk = 0
-    drift_count = 0
-
-    with console.status("[bold green]Verifying statements...") as status:
-        for i, (stmt_type, stmt) in enumerate(statements):
-            status.update(f"[bold green]Verifying statement {i+1}/{len(statements)}...")
-
-            result_entry = {
-                "id": i + 1,
-                "type": stmt_type,
-                "statement": stmt,
-                "status": "unknown",
-                "drift_detected": False,
-                "counter_example": None,
-                "time_ms": 0,
-                "business_impact": None,
-            }
-
-            try:
-                if stmt_type == 'COMPUTE':
-                    parsed = parser.parse(stmt)
-                else:
-                    parsed = parser.parse_move(stmt)
-
-                # Create Java equivalent with DOWN rounding
-                if isinstance(parsed, ComputeStatement):
-                    cobol_expr = parsed.expression
-                    if isinstance(cobol_expr, RoundingOp):
-                        java_expr = RoundingOp(
-                            operand=cobol_expr.operand,
-                            scale=cobol_expr.scale,
-                            mode=RoundingMode.DOWN,
-                        )
-                    else:
-                        java_expr = cobol_expr
-                elif isinstance(parsed, MoveStatement):
-                    cobol_expr = parsed.expression
-                    java_expr = cobol_expr  # MOVE uses DOWN already
-                else:
-                    continue
-
-                # Get variables used in the expression
-                shared_inputs = symbols.all_variables()
-
-                # Verify
-                vresult = engine.verify_equivalence(cobol_expr, java_expr, shared_inputs)
-
-                result_entry["status"] = "verified"
-                result_entry["time_ms"] = vresult.verification_time_ms
-                result_entry["drift_detected"] = not vresult.is_equivalent
-
-                if not vresult.is_equivalent:
-                    drift_count += 1
-                    if vresult.counter_example:
-                        result_entry["counter_example"] = {
-                            "inputs": {k: str(v) for k, v in vresult.counter_example.inputs.items()},
-                            "cobol_output": str(vresult.counter_example.output_a),
-                            "java_output": str(vresult.counter_example.output_b),
-                        }
-                        # Calculate business impact (assume 0.01 drift per occurrence)
-                        drift_per_tx = abs(vresult.counter_example.output_a - vresult.counter_example.output_b)
-                        annual_impact = float(drift_per_tx) * transactions * 0.01  # 1% occurrence rate
-                        result_entry["business_impact"] = {
-                            "drift_per_transaction": str(drift_per_tx),
-                            "estimated_annual_impact_eur": round(annual_impact, 2),
-                            "transactions_per_year": transactions,
-                            "occurrence_rate_estimate": "1%",
-                        }
-                        total_drift_risk += annual_impact
-
-            except Exception as e:
-                result_entry["status"] = "error"
-                result_entry["error"] = str(e)
-
-            results.append(result_entry)
-
-    # Generate report
-    report = {
-        "metadata": {
-            "tool": "verify-cbl",
-            "version": __version__,
-            "generated_at": datetime.now().isoformat(),
-            "input_file": str(input_path.absolute()),
-        },
-        "summary": {
-            "total_statements": len(statements),
-            "verified": sum(1 for r in results if r["status"] == "verified"),
-            "drift_detected": drift_count,
-            "errors": sum(1 for r in results if r["status"] == "error"),
-            "total_estimated_annual_risk_eur": round(total_drift_risk, 2),
-        },
-        "results": results,
-    }
-
-    # Write output
-    output_path = Path(output)
-    if format_ == "json":
-        output_path.write_text(json.dumps(report, indent=2))
-    elif format_ == "csv":
-        import csv
-        with open(output_path, 'w', newline='') as f:
-            writer = csv.writer(f)
-            writer.writerow(["ID", "Type", "Statement", "Status", "Drift", "Time(ms)", "Impact(EUR)"])
-            for r in results:
-                impact = r["business_impact"]["estimated_annual_impact_eur"] if r["business_impact"] else ""
-                writer.writerow([r["id"], r["type"], r["statement"], r["status"], r["drift_detected"], r["time_ms"], impact])
-    elif format_ == "pdf":
-        try:
-            from verify_cbl.reporting import generate_pdf_report
-            generate_pdf_report(report, output_path)
-        except ImportError:
-            error_console.print("[red]Error: reportlab required for PDF. Install with: pip install verify-cbl[reports][/red]")
-            raise typer.Exit(1)
-    else:  # summary
-        output_path.write_text(
-            f"Verification Summary\n"
-            f"====================\n"
-            f"Total statements: {report['summary']['total_statements']}\n"
-            f"Verified: {report['summary']['verified']}\n"
-            f"Drift detected: {report['summary']['drift_detected']}\n"
-            f"Errors: {report['summary']['errors']}\n"
-            f"Estimated annual risk: EUR {report['summary']['total_estimated_annual_risk_eur']:,.2f}\n"
+    if not input_file.exists():
+        raise _fail("File not found:", input_file)
+    with console.status("Looking at each statement..."):
+        report = audit_source(
+            input_file.read_text(encoding="utf-8", errors="replace"), _limits(timeout)
         )
+    if not report["results"]:
+        console.print("[yellow]No COMPUTE or MOVE found.[/yellow]")
+        raise typer.Exit(0)
+    try:
+        write_report(report, output, format_)
+    except ImportError as e:
+        raise _fail("A PDF needs reportlab:", "pip install verify-cbl[reports]") from e
+    except ValueError as e:
+        raise _fail("Not written:", e) from e
 
-    # Print summary
-    console.print()
-    table = Table(title="Verification Summary", show_header=True)
-    table.add_column("Metric", style="cyan")
-    table.add_column("Value", justify="right")
-
-    table.add_row("Total statements", str(len(statements)))
-    table.add_row("Verified", f"[green]{report['summary']['verified']}[/green]")
-    table.add_row("Drift detected", f"[{'red' if drift_count > 0 else 'green'}]{drift_count}[/]")
-    table.add_row("Errors", f"[{'yellow' if report['summary']['errors'] > 0 else 'green'}]{report['summary']['errors']}[/]")
-    table.add_row("Est. annual risk", f"[bold]EUR {total_drift_risk:,.2f}[/bold]")
-
+    table = Table(show_header=False, box=None)
+    for name, value in report["summary"].items():
+        table.add_row(name.replace("_", " ").capitalize(), str(value))
     console.print(table)
-    console.print(f"\n[green]Report saved to: {output}[/green]")
+    console.print(f"[green]Report saved to {output}[/green]")
 
 
 @app.command(name="auto-translate")
@@ -1426,7 +634,7 @@ def auto_translate(
     """
     import time
 
-    from verify_cbl.agent import MigrationAgent, MockLLM
+    from verify_cbl.agent import MigrationAgent, RuleWriter
 
     console.print()
 
@@ -1445,7 +653,7 @@ def auto_translate(
         )
         backend_info = f"Ollama ({display_model})"
     else:
-        llm = MockLLM()
+        llm = RuleWriter()
         backend_info = "Mock (Demo)"
 
     console.print(
@@ -1684,13 +892,11 @@ def translate(
         # With JSON audit report:
         verify-cbl translate -s payroll.cbl -o Payroll.java --audit audit.json
     """
-    import re
     from pathlib import Path
 
-    from rich.progress import Progress, SpinnerColumn, TextColumn
 
-    from verify_cbl.agent import MockLLM
-    from verify_cbl.translator import FileTranslator
+    from verify_cbl.agent import RuleWriter
+    from verify_cbl.translator import FileTranslator, VerificationLevel
 
     console.print()
 
@@ -1767,7 +973,7 @@ def translate(
             raise
 
     else:
-        llm = MockLLM()
+        llm = RuleWriter()
         backend_info = "Mock (Demo)"
 
     console.print(
@@ -1820,6 +1026,18 @@ def translate(
             )
         )
 
+        only_tried = sum(b.verification_level == VerificationLevel.STATISTICAL for b in result.blocks)
+        if only_tried:
+            console.print(
+                f"[yellow]No difference found, but not proved:[/yellow] {only_tried} statements"
+            )
+        too_long = sum(b.overflow_risk for b in result.blocks)
+        if too_long:
+            console.print(
+                f"{too_long} results can be too long for their field: there COBOL drops the first "
+                "digits, and this Java keeps them. `verify-cbl batch` shows an input for each."
+            )
+
         if result.verification_failures:
             console.print()
             console.print("[yellow]Verification warnings:[/yellow]")
@@ -1842,7 +1060,7 @@ def translate(
             console.print("[dim]Running post-translation validation...[/dim]")
 
             try:
-                from verify_cbl.compare import CompareReportGenerator, StatementMatcher
+                from verify_cbl.compare import StatementMatcher
                 from verify_cbl.scanners import DataDivisionScanner, JavaStatementExtractor
 
                 # Scan COBOL
@@ -1858,7 +1076,7 @@ def translate(
                 java_result = java_extractor.extract_file(output)
 
                 # Match and verify
-                matcher = StatementMatcher(java_rounding=RoundingMode.HALF_UP)
+                matcher = StatementMatcher(assume_fits=True)
                 match_result = matcher.match_and_verify(
                     cobol_result, java_result, cobol_statements
                 )
@@ -1949,21 +1167,9 @@ def compare(
             help="Z3 solver timeout in milliseconds.",
         ),
     ] = 2000,
-    java_rounding: Annotated[
-        str,
-        typer.Option(
-            "--java-rounding",
-            "-jr",
-            help="Assumed Java rounding: 'none', 'down' (truncate), 'half_up'. Default: 'down'",
-        ),
-    ] = "down",
-    transactions: Annotated[
-        int,
-        typer.Option(
-            "--transactions",
-            help="Estimated annual transaction volume for risk calculation.",
-        ),
-    ] = 1_000_000,
+    java_rounding: JavaRounding = "none",
+    dialect: Dialect = GNUCOBOL,
+    assume_fits: AssumeFits = False,
 ) -> None:
     """Compare COBOL source with Java translation for penny drift.
 
@@ -1974,8 +1180,7 @@ def compare(
     Features:
     - Automatic statement matching by variable name mapping
     - Penny drift detection with counter-examples
-    - Fix suggestions for detected drifts
-    - Annual risk estimation
+    - For each difference, a line of Java that is proved
 
     Examples:
         # Console output
@@ -1987,7 +1192,6 @@ def compare(
         # CSV for spreadsheet
         verify-cbl compare --cobol payroll.cbl --java Payroll.java -o drift.csv -f csv
     """
-    import re
     from pathlib import Path
 
     from verify_cbl.compare import CompareReportGenerator, StatementMatcher
@@ -2041,20 +1245,11 @@ def compare(
     console.print(f"[dim]Found {len(java_result.statements)} Java arithmetic statements.[/dim]")
     console.print()
 
-    # Parse rounding mode
-    rounding_modes = {
-        "none": None,
-        "down": RoundingMode.DOWN,
-        "half_up": RoundingMode.HALF_UP,
-        "floor": RoundingMode.FLOOR,
-        "ceil": RoundingMode.CEILING,
-    }
-    rounding_mode = rounding_modes.get(java_rounding.lower(), RoundingMode.DOWN)
-
-    # Match and verify
     matcher = StatementMatcher(
         z3_timeout_ms=timeout,
-        java_rounding=rounding_mode,
+        java_rounding=java_rounding,
+        dialect=dialect,
+        assume_fits=assume_fits,
     )
 
     console.print("[dim]Matching and verifying statements...[/dim]")
@@ -2070,7 +1265,6 @@ def compare(
         match_result=match_result,
         cobol_file=cobol_file,
         java_file=java_file,
-        transactions_per_year=transactions,
     )
 
     # Output based on format
@@ -2096,6 +1290,7 @@ def compare(
     equivalent = summary.get("equivalent", 0)
     drift = summary.get("drift_detected", 0)
     errors = summary.get("errors", 0)
+    undecided = summary.get("undecided", 0)
 
     status_color = "green" if drift == 0 else "yellow" if drift < 3 else "red"
     status_icon = "✓" if drift == 0 else "⚠" if drift < 3 else "✗"
@@ -2107,7 +1302,8 @@ def compare(
             f"Matched:    {summary.get('matched', 0)}\n"
             f"Equivalent: [green]{equivalent}[/green]\n"
             f"Drift:      [{'red' if drift > 0 else 'green'}]{drift}[/{'red' if drift > 0 else 'green'}]\n"
-            f"Errors:     {errors}",
+            f"Undecided:  {undecided}\n"
+            f"Not read:   {errors}",
             border_style=status_color,
         )
     )
@@ -2121,7 +1317,8 @@ def compare(
 
     console.print()
 
-    if drift > 0:
+    # A pair nobody could check must not pass for a good one
+    if drift or errors or undecided:
         raise typer.Exit(1)
 
 
@@ -2199,7 +1396,8 @@ def serve(
         Panel.fit(
             "[bold cyan]verify-cbl API Server[/bold cyan]\n"
             f"Starting on http://{host}:{port}\n\n"
-            "[dim]Docs: http://{host}:{port}/docs[/dim]",
+            f"[dim]Page: http://{host}:{port}/try\n"
+            f"Docs: http://{host}:{port}/docs[/dim]",
             border_style="cyan",
         )
     )
@@ -2216,82 +1414,18 @@ def serve(
 
 @app.command(name="demo-web")
 def demo_web(
-    port: Annotated[
-        int,
-        typer.Option(
-            "--port",
-            "-p",
-            help="Port for demo web server.",
-        ),
-    ] = 8080,
+    port: Annotated[int, typer.Option("--port", "-p", help="Port on this computer.")] = 8000,
     open_browser: Annotated[
-        bool,
-        typer.Option(
-            "--open/--no-open",
-            help="Open browser automatically.",
-        ),
+        bool, typer.Option("--open/--no-open", help="Open the browser.")
     ] = True,
 ) -> None:
-    """Start the interactive web demo.
-
-    Serves a landing page with an interactive demo playground
-    that showcases verify-cbl capabilities.
-
-    Example:
-        verify-cbl demo-web --port 8080
-    """
-    import http.server
-    import socketserver
+    """Open a page where you paste a COBOL statement and a line of Java. Needs the extra `api`."""
     import threading
     import webbrowser
-    from pathlib import Path
 
-    # Find demo directory
-    demo_dir = Path(__file__).parent.parent.parent / "demo"
-    if not demo_dir.exists():
-        # Try relative to cwd
-        demo_dir = Path("demo")
-
-    if not demo_dir.exists() or not (demo_dir / "index.html").exists():
-        error_console.print(
-            "[red]Error:[/red] Demo files not found.\n"
-            "Expected: demo/index.html"
-        )
-        raise typer.Exit(1)
-
-    console.print()
-    console.print(
-        Panel.fit(
-            "[bold cyan]verify-cbl Web Demo[/bold cyan]\n"
-            f"Starting on http://localhost:{port}\n\n"
-            "[dim]Press Ctrl+C to stop[/dim]",
-            border_style="cyan",
-        )
-    )
-    console.print()
-
-    # Create handler
-    handler = http.server.SimpleHTTPRequestHandler
-
-    # Change to demo directory
-    import os
-    os.chdir(demo_dir)
-
-    try:
-        with socketserver.TCPServer(("", port), handler) as httpd:
-            if open_browser:
-                # Open browser in background thread
-                def open_url():
-                    import time
-                    time.sleep(0.5)
-                    webbrowser.open(f"http://localhost:{port}")
-
-                threading.Thread(target=open_url, daemon=True).start()
-
-            console.print(f"[green]Serving demo at http://localhost:{port}[/green]")
-            httpd.serve_forever()
-    except KeyboardInterrupt:
-        console.print("\n[yellow]Demo server stopped.[/yellow]")
+    if open_browser:
+        threading.Timer(1.5, webbrowser.open, [f"http://127.0.0.1:{port}/try"]).start()
+    serve(host="127.0.0.1", port=port, reload=False)
 
 
 @app.command(name="demo-streamlit")
@@ -2310,8 +1444,6 @@ def demo_streamlit(
     A full-featured demo with:
     - Real-time COBOL/Java verification
     - Industry case studies (payroll, insurance, banking)
-    - ROI calculator for migration projects
-    - Economic impact analysis
 
     Example:
         verify-cbl demo-streamlit --port 8501

@@ -4,8 +4,8 @@
     pip install fonttools brotli
     python .github/readme/draw.py Archivo-Variable.woff2
 
-`amounts` is computed here: 10,000 amounts times 0.22, in whole cents. `pairs` reads the recorded
-runs in benchmarks/results. A README cannot load a font, so the text is set as outlines of Archivo
+`amounts` is computed here: 10,000 amounts times 0.22, in whole cents. `faults` reads the recorded
+run in benchmarks/results/seeded.json. A README cannot load a font, so the text is set as outlines of Archivo
 (SIL Open Font License, https://github.com/Omnibus-Type/Archivo). Each figure comes in light and
 dark, for a wide and for a narrow column.
 """
@@ -20,8 +20,7 @@ from fontTools.varLib.instancer import instantiateVariableFont
 
 HERE = pathlib.Path(__file__).resolve().parent
 RESULTS = HERE.parents[1] / "benchmarks/results"
-ALONE = json.loads((RESULTS / "benchmark_results.json").read_text())
-BOTH = json.loads((RESULTS / "optimized_benchmark_results.json").read_text())
+SEEDED = json.loads((RESULTS / "seeded.json").read_text())
 AMOUNT, RATE = 6312, 22  # cents, percent
 THEMES = {
     "light": dict(ink="#000000", mute="#59636e", field="#ececec", rest="#949494", out="#00854a", out2="#5fb084"),
@@ -78,38 +77,33 @@ def amounts(c, narrow):
     return w, y + 7, out
 
 
-def pairs(c, narrow):
-    """the 42 pairs, 14 to a row: what Z3 settled alone, and what it settled before the sampling"""
-    seen, total = ALONE["confusion_matrix"], ALONE["total_cases"]
-    found, equal = seen["true_positives"], seen["true_negatives"]
-    sampled = BOTH["optimized"]["fuzzing_fallback"]
-    blocks = (
-        ("Z3 alone, 5 seconds a pair", ((found, "out", "shown to differ"), (equal, "out2", "proved equal"), (total - found - equal, "field", "out of time"))),
-        ("Z3 for 2 seconds, then random inputs", ((total - sampled, "out", "settled by Z3"), (sampled, "rest", "settled by random inputs"))),
+def faults(c, narrow):
+    """the wrong lines that the random inputs were tried on, one square each"""
+    total, hidden = SEEDED["differences_tried_with_random_tests"], SEEDED["missed_by_random_tests"]
+    most = max(hidden, key=int)
+    parts = (
+        (total - hidden[most], "rest", f"found by {int(most):,} random inputs too"),
+        (hidden[most], "out", "found by verify-cbl only"),
     )
-    w, width, gap = (400, 400, 4) if narrow else (846, 403, 4)
-    step = (width + gap) / 14
-    out, y, low = "", 0, 0
-    for b, (title, parts) in enumerate(blocks):
-        x, y = (0, low + (34 if b else 0)) if narrow else (b * (width + 40), 0)
-        out += BOLD.set(title, x, y + 16, 19 if narrow else 17, c["ink"])
-        y, i = y + 30, 0
-        for n, fill, _ in parts:
-            d = "".join(box(x + (i + j) % 14 * step, y + (i + j) // 14 * step, step - gap, step - gap) for j in range(n))
-            out += f'<path fill="{c[fill]}" d="{d}"/>'
-            i += n
-        y += 3 * step + 14
-        for n, fill, label in parts:
-            out += f'<path fill="{c[fill]}" d="{box(x, y - 8, 13, 13)}"/>'
-            out += SANS.set(f"{n} {label}", x + 21, y + 4, 18 if narrow else 16, c["ink"])
-            y += 26 if narrow else 24
-        low = max(low, y - 12)
-    return w, low, out
+    w, cols, gap = (400, 25, 3) if narrow else (846, 47, 3)
+    step = (w + gap) / cols
+    out, i = "", 0
+    for n, fill, _ in parts:
+        d = "".join(box((i + j) % cols * step, (i + j) // cols * step, step - gap, step - gap) for j in range(n))
+        out += f'<path fill="{c[fill]}" d="{d}"/>'
+        i += n
+    y = -(-total // cols) * step + 16
+    for k, (n, fill, label) in enumerate(parts):
+        x = 0 if narrow else k * 400
+        out += f'<path fill="{c[fill]}" d="{box(x, y - 5, 13, 13)}"/>'
+        out += SANS.set(f"{n} {label}", x + 21, y + 7, 18, c["ink"])
+        y += 26 if narrow else 0
+    return w, y - (12 if narrow else -14), out
 
 
 if __name__ == "__main__":
     SANS, BOLD = Face(500), Face(600)
-    for draw in (amounts, pairs):
+    for draw in (amounts, faults):
         for theme, colours in THEMES.items():
             for size in ("wide", "narrow"):
                 w, h, body = draw(colours, size == "narrow")

@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from enum import Enum, auto
 
-from verify_cbl.compare.matcher import MatchedPair, VerificationDetail
+from verify_cbl.compare.matcher import VerificationDetail
 from verify_cbl.scanners.java_extractor import JavaArithmeticStatement
 
 
@@ -77,13 +77,27 @@ def generate_fix_suggestion(
     if java_stmt.is_bigdecimal:
         if java_stmt.rounding_mode:
             # Already has rounding, but wrong mode
-            return _suggest_change_rounding(detail, java_stmt, uses_rounded)
+            fix = _suggest_change_rounding(detail, java_stmt, uses_rounded)
         else:
             # BigDecimal without rounding
-            return _suggest_add_rounding(detail, java_stmt, uses_rounded)
+            fix = _suggest_add_rounding(detail, java_stmt, uses_rounded)
     else:
         # Primitive arithmetic (double/float)
-        return _suggest_use_bigdecimal(detail, java_stmt, uses_rounded)
+        fix = _suggest_use_bigdecimal(detail, java_stmt, uses_rounded)
+    if detail.proved_java:
+        fix.suggested_code = _in_place(java_stmt.line_content, detail.proved_java)
+        fix.confidence = 100
+        fix.description = "Replace with a line that is proved the same as the COBOL"
+    return fix
+
+
+def _in_place(original: str, proved: str) -> str:
+    """The proved value, assigned to what the original line assigns."""
+    before, equals, _ = original.partition("=")
+    if not equals:
+        return proved
+    before = re.sub(r"\b(?:double|float|int|long)\b", "BigDecimal", before.strip())
+    return f"{before} = {proved.partition('=')[2].strip()}"
 
 
 def _suggest_add_rounding(
@@ -313,15 +327,10 @@ def _generate_impact(detail: VerificationDetail) -> str:
     if drift == 0:
         return "No drift detected."
 
-    # Estimate annual impact (assuming 1M transactions)
-    annual_impact = drift * 1_000_000
-
-    lines = []
-    lines.append(f"Per-transaction drift: {drift}")
-    lines.append(f"Estimated annual impact (1M transactions): {annual_impact}")
+    lines = [f"Per-transaction drift: {drift}"]
 
     if drift >= Decimal("0.01"):
-        lines.append("SEVERITY: HIGH - Visible penny drift in every affected transaction")
+        lines.append("SEVERITY: HIGH - A cent or more on the inputs found")
     elif drift >= Decimal("0.001"):
         lines.append("SEVERITY: MEDIUM - Sub-penny drift, accumulates over volume")
     else:

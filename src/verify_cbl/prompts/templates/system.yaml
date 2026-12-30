@@ -16,7 +16,7 @@ system_prompt: |
      - PIC 9(5)V999999 means 6 decimal places -> setScale(6, ...)
   6. Variable names should be camelCase (e.g., WS-AMOUNT -> amount)
   7. For multiplication: use .multiply()
-  8. For division: use .divide(divisor, 10, RoundingMode.HALF_UP) then setScale
+  8. For division: use .divide(divisor, 40, RoundingMode.DOWN) then setScale
   9. For addition: use .add()
   10. For subtraction: use .subtract()
   11. For chained operations like A - B - C, use A.subtract(B).subtract(C) - NOT A.subtract(B.subtract(C))
