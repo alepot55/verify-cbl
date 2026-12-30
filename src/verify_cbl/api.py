@@ -22,19 +22,8 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from verify_cbl import __version__
-from verify_cbl.engine import HybridConfig, HybridEngine, SymbolicEngine
-from verify_cbl.ir import NumericType, RangeConstraint, RoundingMode, Variable
-from verify_cbl.parsers import (
-    CobolComputeParser,
-    JavaMathParser,
-    JavaSymbolTable,
-    JavaVariableInfo,
-    SymbolTable,
-    find_computes,
-    read_java,
-)
-from verify_cbl.reporting import Severity, VerificationMethod
-from verify_cbl.utils.naming import cobol_to_java_name
+from verify_cbl.exact import GNUCOBOL, UNREAD, Check, Limits, check_statement, fields_from, ranges_from
+from verify_cbl.parsers import find_computes
 
 # Lazy import FastAPI to avoid import errors when not installed
 try:
@@ -57,7 +46,7 @@ class HealthResponse(BaseModel):
     status: str = "healthy"
     version: str = __version__
     timestamp: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
-    engine: str = "Z3 SMT Solver + Monte Carlo Fuzzing"
+    engine: str = "algebra, every input, Z3"
 
 
 class CheckRequest(BaseModel):
@@ -65,19 +54,32 @@ class CheckRequest(BaseModel):
     cobol: str = Field(..., description="COBOL COMPUTE statement")
     java: str = Field(..., description="Java expression")
     cobol_vars: str = Field(default="", description="COBOL variable definitions (e.g., 'AMT:9(5)V99')")
-    java_rounding: str = Field(default="down", description="Java rounding mode: 'none', 'down', 'half_up'")
-    timeout_ms: int = Field(default=2000, description="Z3 solver timeout in milliseconds")
-    use_hybrid: bool = Field(default=True, description="Use hybrid verification (Z3 + fuzzing fallback)")
+    java_vars: str = Field(
+        default="", description="name:min:max, for a variable with fewer values than its PIC allows"
+    )
+    java_rounding: str = Field(
+        default="none", description="What the program does later to a line that does not round"
+    )
+    dialect: str = Field(default=GNUCOBOL, description="'gnucobol', 'ibm' or 'ibm-extend'")
+    assume_fits: bool = Field(
+        default=False, description="Take for granted that the result fits its COBOL field"
+    )
+    timeout_ms: int = Field(default=2000, description="Milliseconds for each call to Z3")
 
 
 class CheckResponse(BaseModel):
     """Response for equivalence check."""
     is_equivalent: bool
-    method: str  # "formal" or "fuzzing"
+    is_unknown: bool = False
+    method: str  # "algebra", "every input", "Z3" or "inputs tried"
     verification_time_ms: float
     counter_example: dict | None = None
     severity: str | None = None  # "critical", "warning", "info"
     message: str
+    too_long: bool = False
+    """The two differ only because the result does not fit its COBOL field."""
+    assumed: list[str] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
 
 
 class TranslateRequest(BaseModel):
@@ -106,9 +108,12 @@ class CompareRequest(BaseModel):
     """Request for comparing COBOL and Java files."""
     cobol_source: str = Field(..., description="COBOL source code")
     java_source: str = Field(..., description="Java source code")
-    java_rounding: str = Field(default="down", description="Assumed Java rounding mode")
-    timeout_ms: int = Field(default=2000, description="Z3 solver timeout per statement")
-    transactions_per_year: int = Field(default=1_000_000, description="Transaction volume for risk calculation")
+    java_rounding: str = Field(
+        default="none", description="What the program does later to a line that does not round"
+    )
+    dialect: str = Field(default=GNUCOBOL, description="'gnucobol', 'ibm' or 'ibm-extend'")
+    assume_fits: bool = Field(default=False, description="Take for granted that each result fits")
+    timeout_ms: int = Field(default=2000, description="Milliseconds for each call to Z3")
 
 
 class MatchResult(BaseModel):
@@ -121,6 +126,8 @@ class MatchResult(BaseModel):
     method: str | None
     counter_example: dict | None = None
     fix_suggestion: str | None = None
+    """A line of Java that is proved the same."""
+    error: str | None = None
 
 
 class CompareResponse(BaseModel):
@@ -128,73 +135,57 @@ class CompareResponse(BaseModel):
     success: bool
     summary: dict
     matches: list[MatchResult]
-    annual_risk_eur: float = 0.0
     errors: list[str] = Field(default_factory=list)
 
 
 class BatchRequest(BaseModel):
-    """Request for batch verification."""
-    statements: list[str] = Field(..., description="List of COBOL COMPUTE statements")
-    timeout_ms: int = Field(default=2000, description="Z3 timeout per statement")
-    transactions_per_year: int = Field(default=1_000_000, description="Annual transaction volume")
-
-
-class BatchResult(BaseModel):
-    """Result for a single statement in batch."""
-    id: int
-    statement: str
-    status: str  # "verified", "drift", "error"
-    drift_detected: bool = False
-    counter_example: dict | None = None
-    business_impact: dict | None = None
-    time_ms: float = 0.0
+    """Request for looking at COBOL statements alone."""
+    statements: list[str] = Field(..., description="COBOL COMPUTE or MOVE statements")
+    cobol_vars: str = Field(default="", description="NAME:PIC of the fields")
+    timeout_ms: int = Field(default=2000, description="Milliseconds for each call to Z3")
 
 
 class BatchResponse(BaseModel):
-    """Response for batch verification."""
-    total_statements: int
-    verified: int
-    drift_detected: int
-    errors: int
-    total_annual_risk_eur: float
-    results: list[BatchResult]
-
-
-# =============================================================================
-# Helper Functions
-# =============================================================================
-
-
-def parse_cobol_vars(vars_str: str, symbol_table: SymbolTable) -> None:
-    """Parse COBOL variable definitions."""
-    if not vars_str:
-        return
-    parts = vars_str.replace(",", " ").split()
-    for part in parts:
-        part = part.strip()
-        if not part:
-            continue
-        if ":" not in part:
-            raise ValueError(f"Invalid variable format: '{part}'. Expected 'NAME:PIC'")
-        name, pic = part.split(":", 1)
-        symbol_table.define(name.strip(), pic.strip())
-
-
-def get_rounding_mode(mode_str: str) -> RoundingMode | None:
-    """Convert rounding mode string to enum."""
-    modes = {
-        "none": None,
-        "down": RoundingMode.DOWN,
-        "half_up": RoundingMode.HALF_UP,
-        "floor": RoundingMode.FLOOR,
-        "ceil": RoundingMode.CEILING,
-    }
-    return modes.get(mode_str.lower())
+    """What a translation has to take care of, statement by statement."""
+    summary: dict[str, int]
+    results: list[dict[str, Any]]
 
 
 # =============================================================================
 # Create FastAPI App
 # =============================================================================
+
+
+def as_json(found: Check, assume_fits: bool) -> dict[str, Any]:
+    """An answer, as the API and the MCP server give it."""
+    result = found.result(assume_fits)
+    example = None
+    if ce := result.counter_example:
+        example = {
+            "inputs": {k: f"{v:f}" for k, v in ce.inputs.items()},
+            "cobol_output": f"{ce.output_a:f}",
+            "java_output": None if ce.output_b is None else f"{ce.output_b:f}",
+            "difference": f"{ce.difference:f}",
+            "difference_cents": ce.difference_cents,
+        }
+    if result.is_equivalent:
+        message = "The same on every input"
+    elif result.is_unknown:
+        message = "Not decided"
+    else:
+        message = "Penny drift detected"
+    return {
+        "is_equivalent": result.is_equivalent,
+        "is_unknown": result.is_unknown,
+        "method": str(result.z3_statistics["how"]),
+        "verification_time_ms": result.verification_time_ms,
+        "counter_example": example,
+        "severity": result.severity.value if example else None,
+        "message": message,
+        "too_long": found.overflow is not None and not assume_fits,
+        "assumed": list(found.assumed),
+        "notes": list(found.notes),
+    }
 
 
 def create_app() -> "FastAPI":
@@ -252,111 +243,18 @@ def create_app() -> "FastAPI":
         Detects penny drift caused by rounding mode differences.
         """
         try:
-            # Parse COBOL
-            cobol_symbols = SymbolTable()
-            parse_cobol_vars(request.cobol_vars, cobol_symbols)
-
-            cobol_parser = CobolComputeParser(cobol_symbols, auto_declare=True)
-            cobol_result = cobol_parser.parse(request.cobol)
-            cobol_expr = cobol_result.expression
-
-            # Build shared inputs from COBOL variables
-            shared_inputs = []
-            for var in cobol_symbols.all_variables():
-                var_info = cobol_symbols._variables.get(var.name.upper())
-                shared_var = Variable(
-                    name=var.name,
-                    type_=NumericType.DECIMAL,
-                    constraints=(
-                        RangeConstraint(
-                            min_value=Decimal("0.01"),
-                            max_value=Decimal("100.00"),
-                        ),
-                    ),
-                )
-                shared_inputs.append(shared_var)
-
-            # Build Java symbol table
-            java_symbols = JavaSymbolTable(default_type=NumericType.DECIMAL)
-            for var in shared_inputs:
-                java_symbols.define(
-                    var.name,
-                    type_=NumericType.DECIMAL,
-                    min_value=Decimal("0.01"),
-                    max_value=Decimal("100.00"),
-                )
-                if var.name.lower() != var.name:
-                    lower_info = JavaVariableInfo(
-                        name=var.name,
-                        type_=NumericType.DECIMAL,
-                        min_value=Decimal("0.01"),
-                        max_value=Decimal("100.00"),
-                    )
-                    java_symbols._variables[var.name.lower()] = lower_info
-
-            # Parse Java
-            java_parser = JavaMathParser(
-                symbol_table=java_symbols,
-                default_type=NumericType.DECIMAL,
-                auto_declare=False,
+            found = check_statement(
+                request.cobol,
+                request.java,
+                request.cobol_vars,
+                ranges=ranges_from(request.java_vars),
+                dialect=request.dialect,
+                java_rounding=request.java_rounding,
+                limits=Limits(solver_seconds=request.timeout_ms / 1000),
             )
-            reading = read_java(request.java, get_rounding_mode(request.java_rounding))
-            java_expr = java_parser.parse(reading.code).expression
-
-            # Apply rounding
-            if reading.rounding is not None:
-                from verify_cbl.ir import RoundingOp
-                java_expr = RoundingOp(
-                    operand=java_expr, scale=reading.scale, mode=reading.rounding
-                )
-
-            # Verify
-            if request.use_hybrid:
-                config = HybridConfig(
-                    z3_timeout_ms=min(request.timeout_ms, 2000),
-                    fuzzing_iterations=100_000,
-                )
-                engine = HybridEngine(config)
-            else:
-                engine = SymbolicEngine(timeout_ms=request.timeout_ms)
-
-            result = engine.verify_equivalence(
-                expr_a=cobol_expr,
-                expr_b=java_expr,
-                shared_inputs=shared_inputs,
-            )
-
-            # Build response
-            counter_example = None
-            if result.counter_example:
-                ce = result.counter_example
-                counter_example = {
-                    "inputs": {k: str(v) for k, v in ce.inputs.items()},
-                    "cobol_output": str(ce.output_a),
-                    "java_output": str(ce.output_b),
-                    "difference": str(ce.difference),
-                    "difference_cents": ce.difference_cents,
-                }
-
-            severity = None
-            if not result.is_equivalent and result.severity:
-                severity = result.severity.value
-
-            message = "Equivalent" if result.is_equivalent else "Penny drift detected"
-            if result.is_unknown:
-                message = "Verification timeout"
-
-            return CheckResponse(
-                is_equivalent=result.is_equivalent,
-                method=result.method.value if result.method else "unknown",
-                verification_time_ms=result.verification_time_ms,
-                counter_example=counter_example,
-                severity=severity,
-                message=message,
-            )
-
-        except Exception as e:
-            raise HTTPException(status_code=400, detail=str(e))
+        except UNREAD as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        return CheckResponse(**as_json(found, request.assume_fits))
 
     # =========================================================================
     # Translate Endpoint - Full File Translation
@@ -371,7 +269,7 @@ def create_app() -> "FastAPI":
         Control flow is translated using LLM.
         """
         try:
-            from verify_cbl.agent import MockLLM
+            from verify_cbl.agent import RuleWriter
             from verify_cbl.translator import FileTranslator
 
             # Create LLM backend
@@ -408,7 +306,7 @@ def create_app() -> "FastAPI":
                     )
 
             else:
-                llm = MockLLM()
+                llm = RuleWriter()
 
             # Create temp files for translation
             with tempfile.NamedTemporaryFile(
@@ -483,7 +381,7 @@ def create_app() -> "FastAPI":
         Automatically matches statements and detects semantic differences.
         """
         try:
-            from verify_cbl.compare import CompareReportGenerator, StatementMatcher
+            from verify_cbl.compare import StatementMatcher
             from verify_cbl.scanners import DataDivisionScanner, JavaStatementExtractor
 
             # Create temp files
@@ -512,10 +410,11 @@ def create_app() -> "FastAPI":
                 java_result = java_extractor.extract_file(java_path)
 
                 # Match and verify
-                rounding_mode = get_rounding_mode(request.java_rounding) or RoundingMode.DOWN
                 matcher = StatementMatcher(
                     z3_timeout_ms=request.timeout_ms,
-                    java_rounding=rounding_mode,
+                    java_rounding=request.java_rounding,
+                    dialect=request.dialect,
+                    assume_fits=request.assume_fits,
                 )
 
                 match_result = matcher.match_and_verify(
@@ -524,38 +423,32 @@ def create_app() -> "FastAPI":
                     cobol_statements=cobol_statements,
                 )
 
-                # Build response
                 matches = []
-                for m in match_result.matches:
-                    counter_example = None
-                    if hasattr(m, 'counter_example') and m.counter_example:
-                        counter_example = {
-                            "inputs": {k: str(v) for k, v in m.counter_example.items()},
+                for detail in match_result.verifications:
+                    pair = detail.matched_pair
+                    example = None
+                    if detail.counter_example is not None:
+                        example = {
+                            "inputs": {k: f"{v:f}" for k, v in detail.counter_example.items()},
+                            "cobol_output": str(detail.cobol_result),
+                            "java_output": str(detail.java_result),
                         }
-
                     matches.append(MatchResult(
-                        cobol_statement=m.cobol_statement,
-                        cobol_line=m.cobol_line,
-                        java_statement=m.java_statement,
-                        java_line=m.java_line,
-                        is_equivalent=m.is_equivalent,
-                        method=m.method.value if m.method else None,
-                        counter_example=counter_example,
-                        fix_suggestion=m.fix_suggestion if hasattr(m, 'fix_suggestion') else None,
+                        cobol_statement=pair.cobol_statement,
+                        cobol_line=pair.cobol_line,
+                        java_statement=pair.java_statement and pair.java_statement.line_content,
+                        java_line=pair.java_line,
+                        is_equivalent=None if detail.error else detail.is_equivalent,
+                        method=None if detail.error else detail.verification_method,
+                        counter_example=example,
+                        fix_suggestion=detail.proved_java,
+                        error=detail.error,
                     ))
-
-                # Calculate annual risk
-                annual_risk = 0.0
-                for m in match_result.matches:
-                    if not m.is_equivalent and hasattr(m, 'drift_amount'):
-                        # Assume 1% occurrence rate
-                        annual_risk += float(m.drift_amount or 0) * request.transactions_per_year * 0.01
 
                 return CompareResponse(
                     success=True,
                     summary=match_result.summary,
                     matches=matches,
-                    annual_risk_eur=annual_risk,
                 )
 
             finally:
@@ -573,121 +466,23 @@ def create_app() -> "FastAPI":
     @app.post("/batch", response_model=BatchResponse, tags=["Verification"])
     async def batch_verify(request: BatchRequest):
         """
-        Batch verify multiple COBOL COMPUTE statements.
+        Look at COBOL statements alone, before any Java is written.
 
-        Returns verification results and business impact analysis.
+        For each: whether rounding matters, whether the result can be too long for its field,
+        whether IBM and GnuCOBOL differ, and a line of Java that is proved.
         """
+        from verify_cbl.audit import audit_statement, summary_of
+
         try:
-            from verify_cbl.ir import RoundingOp
-            from verify_cbl.parsers import ComputeStatement, MoveStatement
-
-            config = HybridConfig(
-                z3_timeout_ms=request.timeout_ms,
-                fuzzing_iterations=50_000,
-            )
-            engine = HybridEngine(config)
-            symbols = SymbolTable()
-            parser = CobolComputeParser(symbols, auto_declare=True)
-
-            results = []
-            total_risk = 0.0
-            verified_count = 0
-            drift_count = 0
-            error_count = 0
-
-            for i, stmt in enumerate(request.statements, 1):
-                result_entry = BatchResult(
-                    id=i,
-                    statement=stmt,
-                    status="unknown",
-                )
-
-                try:
-                    # Determine statement type
-                    stmt_upper = stmt.upper().strip()
-                    if stmt_upper.startswith("COMPUTE"):
-                        parsed = parser.parse(stmt)
-                    elif stmt_upper.startswith("MOVE"):
-                        parsed = parser.parse_move(stmt)
-                    else:
-                        result_entry.status = "error"
-                        error_count += 1
-                        results.append(result_entry)
-                        continue
-
-                    # Create Java equivalent with DOWN rounding
-                    if isinstance(parsed, ComputeStatement):
-                        cobol_expr = parsed.expression
-                        if isinstance(cobol_expr, RoundingOp):
-                            java_expr = RoundingOp(
-                                operand=cobol_expr.operand,
-                                scale=cobol_expr.scale,
-                                mode=RoundingMode.DOWN,
-                            )
-                        else:
-                            java_expr = cobol_expr
-                    elif isinstance(parsed, MoveStatement):
-                        cobol_expr = parsed.expression
-                        java_expr = cobol_expr
-                    else:
-                        result_entry.status = "error"
-                        error_count += 1
-                        results.append(result_entry)
-                        continue
-
-                    # Get variables
-                    shared_inputs = symbols.all_variables()
-
-                    # Verify
-                    import time
-                    start = time.time()
-                    vresult = engine.verify_equivalence(cobol_expr, java_expr, shared_inputs)
-                    elapsed = (time.time() - start) * 1000
-
-                    result_entry.time_ms = elapsed
-
-                    if vresult.is_equivalent:
-                        result_entry.status = "verified"
-                        verified_count += 1
-                    else:
-                        result_entry.status = "drift"
-                        result_entry.drift_detected = True
-                        drift_count += 1
-
-                        if vresult.counter_example:
-                            ce = vresult.counter_example
-                            result_entry.counter_example = {
-                                "inputs": {k: str(v) for k, v in ce.inputs.items()},
-                                "cobol_output": str(ce.output_a),
-                                "java_output": str(ce.output_b),
-                            }
-
-                            # Calculate business impact
-                            drift_per_tx = abs(ce.output_a - ce.output_b)
-                            annual_impact = float(drift_per_tx) * request.transactions_per_year * 0.01
-                            result_entry.business_impact = {
-                                "drift_per_transaction": str(drift_per_tx),
-                                "estimated_annual_impact_eur": round(annual_impact, 2),
-                            }
-                            total_risk += annual_impact
-
-                except Exception as e:
-                    result_entry.status = "error"
-                    error_count += 1
-
-                results.append(result_entry)
-
-            return BatchResponse(
-                total_statements=len(request.statements),
-                verified=verified_count,
-                drift_detected=drift_count,
-                errors=error_count,
-                total_annual_risk_eur=round(total_risk, 2),
-                results=results,
-            )
-
-        except Exception as e:
-            raise HTTPException(status_code=500, detail=str(e))
+            fields = fields_from(request.cobol_vars)
+        except UNREAD as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        limits = Limits(solver_seconds=request.timeout_ms / 1000)
+        results = [
+            {"id": n, **audit_statement(text, fields, limits)}
+            for n, text in enumerate(request.statements, 1)
+        ]
+        return BatchResponse(summary=summary_of(results), results=results)
 
     return app
 

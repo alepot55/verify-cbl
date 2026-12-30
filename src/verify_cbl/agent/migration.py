@@ -21,20 +21,13 @@ from decimal import Decimal
 
 from verify_cbl.agent.errors import ErrorCategory
 from verify_cbl.agent.diagnostics import ErrorDiagnoser
-from verify_cbl.agent.providers import LLMProvider, MockLLM
+from verify_cbl.agent.providers import LLMProvider, RuleWriter
 from verify_cbl.agent.results import TranslationAttempt, TranslationResult
 from verify_cbl.agent.state import AgentState
-from verify_cbl.engine import HybridEngine
-from verify_cbl.ir import NumericType, RangeConstraint, RoundingMode, RoundingOp, Variable
-from verify_cbl.parsers import (
-    unread_rounding,
-    BigDecimalSimplifier,
-    CobolComputeParser,
-    JavaMathParser,
-    JavaSymbolTable,
-    SymbolTable,
-)
-from verify_cbl.reporting import VerificationResult
+from verify_cbl.exact import GNUCOBOL, UNREAD, Limits, check_statement, fields_from
+from verify_cbl.exact.cobol import names_of, read_statement
+from verify_cbl.parsers import BigDecimalSimplifier
+from verify_cbl.reporting import VerificationMethod, VerificationResult
 from verify_cbl.utils.naming import cobol_to_java_name as _cobol_to_java
 from verify_cbl.utils.pic_utils import get_target_scale
 
@@ -62,6 +55,10 @@ class ValidationResult:
     suggestions: list[str] | None = None
 
 
+def _listed(inputs: dict[str, Decimal]) -> str:
+    return ", ".join(f"{name} = {value:f}" for name, value in inputs.items())
+
+
 class MigrationAgent:
     """Neuro-symbolic agent for COBOL to Java migration.
 
@@ -74,31 +71,28 @@ class MigrationAgent:
         llm: LLMProvider | None = None,
         max_attempts: int = 5,
         z3_timeout_ms: int = 2000,
-        fuzzing_iterations: int = 100_000,
+        fuzzing_iterations: int = 10_000,
         verbose: bool = True,
+        dialect: str = GNUCOBOL,
     ) -> None:
         """Initialize the migration agent.
 
         Args:
-            llm: LLM provider for code generation. If None, uses MockLLM.
+            llm: LLM provider for code generation. If None, a fixed rule writes the line.
             max_attempts: Maximum self-correction attempts before giving up.
             z3_timeout_ms: Z3 timeout for formal verification.
-            fuzzing_iterations: Number of fuzzing iterations for fallback.
+            fuzzing_iterations: How many inputs to try before looking for a proof.
             verbose: If True, print progress messages.
+            dialect: The rules for a COBOL result in the middle, as in `check_statement`.
         """
-        self.llm = llm or MockLLM()
+        self.llm = llm or RuleWriter()
         self.max_attempts = max_attempts
         self.z3_timeout_ms = z3_timeout_ms
         self.fuzzing_iterations = fuzzing_iterations
         self.verbose = verbose
 
-        from verify_cbl.engine import HybridConfig
-
-        config = HybridConfig(
-            z3_timeout_ms=z3_timeout_ms,
-            fuzzing_iterations=fuzzing_iterations,
-        )
-        self.verifier = HybridEngine(config)
+        self.dialect = dialect
+        self._limits = Limits(tries=fuzzing_iterations, solver_seconds=z3_timeout_ms / 1000)
         self._simplifier = BigDecimalSimplifier()
         self._diagnoser = ErrorDiagnoser()
 
@@ -160,14 +154,10 @@ class MigrationAgent:
         # =====================================================================
         # PHASE 2: COBOL PARSING
         # =====================================================================
-        cobol_symbols = SymbolTable()
-        self._parse_cobol_vars(cobol_vars, cobol_symbols)
-
         try:
-            cobol_parser = CobolComputeParser(cobol_symbols, auto_declare=True)
-            cobol_result = cobol_parser.parse(cobol_statement)
-            cobol_expr = cobol_result.expression
-        except Exception as e:
+            expected_vars = sorted(names_of(read_statement(cobol_statement)))
+            fields_from(cobol_vars)
+        except UNREAD as e:
             return TranslationResult(
                 success=False,
                 java_code=None,
@@ -175,12 +165,6 @@ class MigrationAgent:
                 total_attempts=0,
                 error_message=f"Failed to parse COBOL: {e}",
             )
-
-        # Build shared inputs for verification
-        shared_inputs = self._build_shared_inputs(cobol_symbols)
-
-        # Get expected variable names for validation
-        expected_vars = [v.name for v in cobol_symbols.all_variables()]
 
         # Get target scale for correct rounding
         target_scale = self._get_target_scale(cobol_statement, cobol_vars)
@@ -269,22 +253,32 @@ class MigrationAgent:
             parse_error: str | None = None
             verification_result: VerificationResult | None = None
 
+            overflow_warning: str | None = None
             try:
-                # Parse Java expression
-                java_expr = self._parse_java_code(java_code, cobol_symbols)
-
-                if java_expr is None:
-                    parse_error = f"Could not parse: '{java_code}'"
-                else:
-                    # Verify equivalence
-                    verification_result = self.verifier.verify_equivalence(
-                        expr_a=cobol_expr,
-                        expr_b=java_expr,
-                        shared_inputs=shared_inputs,
+                check = check_statement(
+                    cobol_statement, java_code, cobol_vars, dialect=self.dialect, limits=self._limits
+                )
+                verification_result = check.result(assume_fits=True)
+                if check.only_tried:
+                    verification_result = VerificationResult.equivalent(
+                        time_ms=verification_result.verification_time_ms,
+                        stats=verification_result.z3_statistics,
+                        method=VerificationMethod.FUZZING,
+                        fuzzing_iterations=check.verdict.tried,
                     )
-                    attempt.verification_result = verification_result
-
-            except Exception as e:
+                attempt.verification_result = verification_result
+                example = verification_result.counter_example
+                if example is not None and example.output_b is None:
+                    parse_error = f"Java throws an ArithmeticException for {_listed(example.inputs)}"
+                if check.overflow is not None and check.overflow.inputs is not None:
+                    too_long = check.result().counter_example
+                    assert too_long is not None
+                    overflow_warning = (
+                        f"OVERFLOW RISK: the result can be too long for {check.target}. "
+                        f"For {_listed(too_long.inputs)} COBOL drops the first digits and keeps "
+                        f"{too_long.output_a:f}, Java gives {too_long.output_b}"
+                    )
+            except UNREAD as e:
                 parse_error = str(e)
                 self._notify("error", {"attempt": attempt_num, "error": str(e)})
 
@@ -292,38 +286,8 @@ class MigrationAgent:
             # SUCCESS CHECK
             # =================================================================
             if verification_result and verification_result.is_equivalent:
-                # SUCCESS! Check for potential overflow
-                overflow_warning = None
-                try:
-                    target_info = cobol_symbols.get_info(cobol_result.target)
-                    target_max = target_info.max_value
-                    target_min = target_info.min_value
-
-                    overflow_result = self.verifier.check_overflow(
-                        expression=cobol_expr,
-                        shared_inputs=shared_inputs,
-                        target_min=target_min,
-                        target_max=target_max,
-                    )
-
-                    if overflow_result.overflow_possible:
-                        overflow_warning = (
-                            f"OVERFLOW RISK: Result can exceed target bounds "
-                            f"({target_min} to {target_max}). "
-                            f"Example: inputs {overflow_result.inputs} → "
-                            f"result {overflow_result.result_value}"
-                        )
-                        self._notify(
-                            "overflow_warning",
-                            {
-                                "target": cobol_result.target,
-                                "max": str(target_max),
-                                "min": str(target_min),
-                                "example_result": str(overflow_result.result_value),
-                            },
-                        )
-                except Exception:
-                    pass
+                if overflow_warning:
+                    self._notify("overflow_warning", {"warning": overflow_warning})
 
                 self._state = AgentState.SUCCESS
                 self._notify(
@@ -394,23 +358,6 @@ class MigrationAgent:
             error_message=final_error,
         )
 
-    def _parse_cobol_vars(self, vars_str: str, symbol_table: SymbolTable) -> None:
-        """Parse COBOL variable definitions into symbol table."""
-        if not vars_str:
-            return
-
-        parts = vars_str.replace(",", " ").split()
-        for part in parts:
-            part = part.strip()
-            if not part or ":" not in part:
-                continue
-
-            name, pic = part.split(":", 1)
-            try:
-                symbol_table.define(name.strip(), pic.strip())
-            except ValueError:
-                pass
-
     def _get_target_scale(self, cobol: str, cobol_vars: str) -> int:
         """Extract the decimal scale from the target variable's PIC clause.
 
@@ -478,171 +425,6 @@ class MigrationAgent:
 
         return bool(intermediate_vars), list(set(intermediate_vars))
 
-    def _build_shared_inputs(self, cobol_symbols: SymbolTable) -> list[Variable]:
-        """Build shared input variables from COBOL symbol table.
-
-        Uses actual PIC clause information to set proper constraints:
-        - Integer variables (PIC 9(n)) are constrained to integer values
-        - Decimal variables get proper min/max from PIC bounds
-        - decimal_places is set to match the PIC for discrete testing
-        """
-        result = []
-        for var in cobol_symbols.all_variables():
-            var_info = cobol_symbols._variables.get(var.name.upper())
-
-            if var_info:
-                # Use actual PIC information for bounds
-                decimal_digits = var_info.decimal_digits
-                integer_digits = var_info.integer_digits
-
-                # Calculate proper min/max from PIC
-                # For PIC 9(n): max = 10^n - 1, min = 0
-                # For PIC 9(n)V99: max = 10^n - 0.01, min = 0
-                if decimal_digits == 0:
-                    # Integer variable - max is 10^n - 1
-                    max_value = Decimal(10 ** integer_digits - 1)
-                    min_value = Decimal(0) if not var_info.signed else -max_value
-                    # For small integers, use minimum of 1 to avoid division by zero
-                    if min_value == Decimal(0) and integer_digits <= 2:
-                        min_value = Decimal(1)
-                else:
-                    # Decimal variable
-                    max_value = var_info.max_value
-                    min_value = Decimal("0.01") if not var_info.signed else var_info.min_value
-
-                # Use decimal_places to constrain Z3 to valid COBOL values
-                # This prevents Z3 from testing with values like 0.3344... for PIC 9(2)
-                shared_var = Variable(
-                    name=var.name,
-                    type_=NumericType.DECIMAL,
-                    constraints=(
-                        RangeConstraint(
-                            min_value=min_value,
-                            max_value=max_value,
-                            decimal_places=decimal_digits,  # Constrain to valid PIC values
-                        ),
-                    ),
-                )
-            else:
-                # Fallback for undefined variables
-                shared_var = Variable(
-                    name=var.name,
-                    type_=NumericType.DECIMAL,
-                    constraints=(
-                        RangeConstraint(
-                            min_value=Decimal("0.01"),
-                            max_value=Decimal("100.00"),
-                            decimal_places=2,
-                        ),
-                    ),
-                )
-            result.append(shared_var)
-        return result
-
-    def _parse_java_code(
-        self,
-        java_code: str,
-        cobol_symbols: SymbolTable,
-    ) -> RoundingOp | None:
-        """Parse Java code and wrap with appropriate rounding."""
-        from verify_cbl.parsers import JavaVariableInfo
-
-        # Build Java symbol table from COBOL symbols
-        java_symbols = JavaSymbolTable(default_type=NumericType.DECIMAL)
-
-        for var in cobol_symbols.all_variables():
-            cobol_name = var.name.upper()
-
-            # Generate ALL possible Java naming variations
-            # This handles any naming convention an LLM might use:
-            # - tassoEurUsd, tassoEURUSD, wsTassoEurUsd, TASSO_EUR_USD, etc.
-            all_variations = self._generate_all_java_variations(cobol_name)
-
-            # Register every variation, mapping back to COBOL name for Z3
-            for java_variation in all_variations:
-                if java_variation not in java_symbols._variables:
-                    java_symbols._variables[java_variation] = JavaVariableInfo(
-                        name=cobol_name,  # Map to COBOL name for Z3
-                        type_=NumericType.DECIMAL,
-                        min_value=Decimal("0.01"),
-                        max_value=Decimal("100.00"),
-                    )
-
-        # Extract rounding mode from the FINAL setScale() call
-        # This is critical: intermediate divisions may use HALF_UP for precision,
-        # but the FINAL setScale determines COBOL equivalence
-        rounding_mode = RoundingMode.DOWN  # Default
-        scale = 2  # Default
-
-        # Find ALL setScale() calls and use the LAST one
-        setscale_matches = list(re.finditer(r"\.setScale\s*\((\d+)\s*,\s*RoundingMode\.(\w+)", java_code))
-        if setscale_matches:
-            # Use the LAST setScale for the final rounding mode
-            final_match = setscale_matches[-1]
-            scale = int(final_match.group(1))
-            mode_str = final_match.group(2)
-            if mode_str not in RoundingMode.__members__:
-                return None
-            rounding_mode = RoundingMode[mode_str]
-        else:
-            # Fallback: check for any rounding mode mention
-            if "RoundingMode.DOWN" in java_code or "ROUND_DOWN" in java_code:
-                rounding_mode = RoundingMode.DOWN
-            elif "RoundingMode.HALF_UP" in java_code or "HALF_UP" in java_code:
-                rounding_mode = RoundingMode.HALF_UP
-            elif "double " in java_code or "float " in java_code:
-                # Double/float default to truncation
-                rounding_mode = RoundingMode.DOWN
-
-        # Strip type keywords
-        cleaned_code = java_code
-        for type_kw in ["double ", "float ", "BigDecimal ", "Double ", "Float "]:
-            cleaned_code = cleaned_code.replace(type_kw, "")
-
-        # Remove BigDecimal method calls that we can't parse yet
-        # For now, simplify to arithmetic notation
-        cleaned_code = self._simplify_bigdecimal_calls(cleaned_code)
-
-        try:
-            java_parser = JavaMathParser(
-                symbol_table=java_symbols,
-                default_type=NumericType.DECIMAL,
-                auto_declare=True,
-            )
-            java_result = java_parser.parse(cleaned_code)
-
-            # Apply detected rounding mode with extracted scale
-            return RoundingOp(
-                operand=java_result.expression,
-                scale=scale,
-                mode=rounding_mode,
-            )
-
-        except Exception:
-            return None
-
-    def _simplify_bigdecimal_calls(self, code: str) -> str:
-        """Simplify BigDecimal method calls to arithmetic notation.
-
-        Delegates to BigDecimalSimplifier for the actual conversion.
-
-        Handles chained calls like: a.add(b).add(c).multiply(d)
-        Converts to: ((a + b) + c) * d
-
-        Also handles LLM patterns for integer variables:
-        - BigDecimal.valueOf(x) → x
-        - new BigDecimal(String.valueOf(x)) → x
-        """
-        result = self._simplifier.simplify(code)
-        return result.simplified_code
-
-    def _remove_setscale(self, code: str) -> str:
-        """Remove .setScale(...) calls, handling nested parentheses.
-
-        Delegates to BigDecimalSimplifier.
-        """
-        return self._simplifier._remove_setscale(code)
-
     def _clean_llm_output(self, output: str) -> str:
         """Clean up LLM output to extract only the Java code.
 
@@ -678,149 +460,6 @@ class MigrationAgent:
         Delegates to the centralized utility function.
         """
         return _cobol_to_java(cobol_name)
-
-    def _camelcase_with_prefix(self, cobol_name: str) -> str:
-        """Convert COBOL name to Java camelCase keeping the prefix.
-
-        Some LLMs keep the WS- prefix as 'ws', so we need to handle both:
-        - WS-AMOUNT → amount (standard, via _cobol_to_java_name)
-        - WS-AMOUNT → wsAmount (keeping prefix)
-
-        Args:
-            cobol_name: COBOL variable name (e.g., "WS-TASSO-EUR-USD").
-
-        Returns:
-            Java-style camelCase with prefix (e.g., "wsTassoEurUsd").
-        """
-        # Convert the whole name to camelCase without removing prefix
-        parts = cobol_name.lower().split("-")
-        if not parts:
-            return cobol_name.lower()
-
-        # First part stays lowercase, rest get title case
-        result = parts[0]
-        for part in parts[1:]:
-            if part:
-                result += part.title()
-
-        return result
-
-    def _generate_all_java_variations(self, cobol_name: str) -> list[str]:
-        """Generate ALL possible Java naming variations for a COBOL variable.
-
-        LLMs can generate many different naming conventions:
-        - WS-TASSO-EUR-USD → tassoEurUsd (standard camelCase)
-        - WS-TASSO-EUR-USD → wsTassoEurUsd (with ws prefix)
-        - WS-TASSO-EUR-USD → tassoEURUSD (uppercase acronyms)
-        - WS-TASSO-EUR-USD → tasso_eur_usd (snake_case)
-        - WS-TASSO-EUR-USD → TASSO_EUR_USD (uppercase snake)
-        - WS-STEP-1 → step1, stepOne, wsStep1, wsStepOne (number variations)
-        - etc.
-
-        Returns all variations so JavaSymbolTable can find any of them.
-        """
-        # Number-to-word mapping for LLM conversions
-        NUMBER_TO_WORD = {
-            "1": "One", "2": "Two", "3": "Three", "4": "Four", "5": "Five",
-            "6": "Six", "7": "Seven", "8": "Eight", "9": "Nine", "10": "Ten",
-        }
-
-        variations = set()
-
-        # Original COBOL name and variations
-        variations.add(cobol_name)
-        variations.add(cobol_name.upper())
-        variations.add(cobol_name.lower())
-        variations.add(cobol_name.replace("-", "_"))
-        variations.add(cobol_name.replace("-", "_").lower())
-
-        # Remove WS- prefix
-        base_name = cobol_name
-        if cobol_name.upper().startswith("WS-"):
-            base_name = cobol_name[3:]
-        elif cobol_name.upper().startswith("WS_"):
-            base_name = cobol_name[3:]
-
-        # Parts without prefix
-        parts = base_name.lower().split("-")
-        parts_upper = [p.upper() for p in parts]
-
-        # Standard camelCase: tassoEurUsd
-        if parts:
-            std_camel = parts[0].lower() + "".join(p.title() for p in parts[1:])
-            variations.add(std_camel)
-
-        # With ws prefix: wsTassoEurUsd
-        if parts:
-            ws_camel = "ws" + "".join(p.title() for p in parts)
-            variations.add(ws_camel)
-
-        # Uppercase acronyms pattern: tassoEURUSD (common LLM mistake)
-        # Keep first part lowercase, rest uppercase
-        if parts:
-            upper_acronym = parts[0].lower() + "".join(p.upper() for p in parts[1:])
-            variations.add(upper_acronym)
-            # With ws prefix
-            variations.add("ws" + parts[0].title() + "".join(p.upper() for p in parts[1:]))
-
-        # Mixed pattern: some parts title, some upper (e.g., tassoEurUSD)
-        if len(parts) > 1:
-            for i in range(len(parts)):
-                mixed = parts[0].lower()
-                for j, p in enumerate(parts[1:], 1):
-                    if j >= i:
-                        mixed += p.upper()
-                    else:
-                        mixed += p.title()
-                variations.add(mixed)
-
-        # Snake case variations
-        variations.add("_".join(parts))
-        variations.add("_".join(parts_upper))
-        variations.add("_".join(parts).lower())
-
-        # With WS prefix variations
-        variations.add("WS_" + "_".join(parts_upper))
-        variations.add("ws_" + "_".join(parts))
-
-        # Without any separator (rare but possible)
-        variations.add("".join(parts))
-        variations.add("".join(parts_upper))
-        variations.add("".join(p.title() for p in parts))
-
-        # Handle case where LLM generates typos like 'wsImpOrtoEur' for 'WS-IMPORTO-EUR'
-        # This is harder to predict, but we can add some common patterns
-        if parts:
-            # First letter upper for each part
-            variations.add(parts[0] + "".join(p.capitalize() for p in parts[1:]))
-
-        # ===================================================================
-        # NUMBER-TO-WORD VARIATIONS (WS-STEP-1 → stepOne, wsStepOne, etc.)
-        # ===================================================================
-        # Check if any part is a number and create word variations
-        has_number = any(p in NUMBER_TO_WORD for p in parts)
-        if has_number:
-            # Create parts with numbers converted to words
-            word_parts = []
-            for p in parts:
-                if p in NUMBER_TO_WORD:
-                    word_parts.append(NUMBER_TO_WORD[p].lower())
-                else:
-                    word_parts.append(p)
-
-            # Standard camelCase with word: step1 → stepOne
-            word_camel = word_parts[0].lower() + "".join(p.title() for p in word_parts[1:])
-            variations.add(word_camel)
-
-            # With ws prefix: wsStep1 → wsStepOne
-            ws_word_camel = "ws" + "".join(p.title() for p in word_parts)
-            variations.add(ws_word_camel)
-
-            # Also add capitalized versions
-            variations.add(word_camel.title())
-            variations.add("ws" + word_camel[0].upper() + word_camel[1:])
-
-        return list(variations)
 
     def _build_prompt(
         self, cobol: str, error_feedback: str | None, cobol_vars: str = "", scale: int = 2
@@ -1070,18 +709,6 @@ CRITICAL:
                 ],
             )
 
-        # A rounding or a division that the check cannot follow
-        if reason := unread_rounding(java_code):
-            return ValidationResult(
-                is_valid=False,
-                error_category=ErrorCategory.SYNTAX_ERROR,
-                error_message=reason,
-                suggestions=[
-                    "Give every divide 20 decimals: .divide(x, 20, RoundingMode.HALF_UP)",
-                    "Call setScale once, at the end",
-                ],
-            )
-
         # Check for correct RoundingMode in FINAL setScale() only
         # Note: HALF_UP inside divide() for intermediate precision is OK
         # Only the final setScale() rounding mode matters for COBOL equivalence
@@ -1091,7 +718,7 @@ CRITICAL:
 
         # Find the LAST setScale() call and check its rounding mode
         setscale_matches = list(re.finditer(r'\.setScale\([^)]+\)', java_code))
-        if setscale_matches:
+        if setscale_matches and not re.search(r'ROUNDED\s+MODE', cobol_statement, re.IGNORECASE):
             final_setscale = setscale_matches[-1].group(0)
             if f"RoundingMode.{wrong_mode}" in final_setscale or f".{wrong_mode}" in final_setscale:
                 return ValidationResult(

@@ -24,7 +24,6 @@ import asyncio
 import json
 import sys
 import tempfile
-from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -41,146 +40,65 @@ try:
 except ImportError:
     MCP_AVAILABLE = False
 
-from verify_cbl import __version__
-from verify_cbl.engine import HybridConfig, HybridEngine
-from verify_cbl.ir import NumericType, RangeConstraint, RoundingMode, Variable
-from verify_cbl.parsers import (
-    CobolComputeParser,
-    JavaMathParser,
-    JavaSymbolTable,
-    JavaVariableInfo,
-    SymbolTable,
-    find_computes,
-    read_java,
-)
-from verify_cbl.utils.naming import cobol_to_java_name
-
-
-def parse_cobol_vars(vars_str: str, symbol_table: SymbolTable) -> None:
-    """Parse COBOL variable definitions."""
-    if not vars_str:
-        return
-    parts = vars_str.replace(",", " ").split()
-    for part in parts:
-        part = part.strip()
-        if not part:
-            continue
-        if ":" not in part:
-            raise ValueError(f"Invalid variable format: '{part}'")
-        name, pic = part.split(":", 1)
-        symbol_table.define(name.strip(), pic.strip())
+from verify_cbl.api import as_json
+from verify_cbl.exact import GNUCOBOL, UNREAD, check_paragraph, check_statement, fields_from
+from verify_cbl.exact.write import write_java
+from verify_cbl.parsers import find_computes
 
 
 async def verify_cobol_java(
     cobol_statement: str,
     java_expression: str,
     cobol_vars: str = "",
-    java_rounding: str = "down",
+    java_rounding: str = "none",
+    dialect: str = GNUCOBOL,
+    assume_fits: bool = False,
 ) -> dict[str, Any]:
-    """Verify equivalence between COBOL and Java code.
+    """Whether a line of Java gives the amount of a COBOL statement, on every input.
 
     Args:
-        cobol_statement: COBOL COMPUTE statement (e.g., 'COMPUTE RESULT ROUNDED = AMOUNT * 0.22.')
-        java_expression: Java expression (e.g., 'double result = amount * 0.22;')
-        cobol_vars: Variable definitions (e.g., 'AMOUNT:9(5)V99')
-        java_rounding: Rounding mode ('none', 'down', 'half_up')
+        cobol_statement: Such as `COMPUTE RESULT ROUNDED = AMOUNT * 0.22.`
+        java_expression: Such as `double result = amount * 0.22;`
+        cobol_vars: NAME:PIC of the fields, such as `AMOUNT:9(5)V99`
+        java_rounding: What the program does later to a line that does not round
+        dialect: `gnucobol`, `ibm` or `ibm-extend`
+        assume_fits: Whether to take for granted that the result fits its field
 
     Returns:
-        Verification result with equivalence status and counter-example if drift detected
+        The answer, with an input where the two differ and a line of Java that is proved.
     """
     try:
-        # Parse COBOL
-        cobol_symbols = SymbolTable()
-        parse_cobol_vars(cobol_vars, cobol_symbols)
-
-        cobol_parser = CobolComputeParser(cobol_symbols, auto_declare=True)
-        cobol_result = cobol_parser.parse(cobol_statement)
-        cobol_expr = cobol_result.expression
-
-        # Build shared inputs
-        shared_inputs = []
-        for var in cobol_symbols.all_variables():
-            shared_var = Variable(
-                name=var.name,
-                type_=NumericType.DECIMAL,
-                constraints=(
-                    RangeConstraint(
-                        min_value=Decimal("0.01"),
-                        max_value=Decimal("100.00"),
-                    ),
-                ),
-            )
-            shared_inputs.append(shared_var)
-
-        # Build Java symbol table
-        java_symbols = JavaSymbolTable(default_type=NumericType.DECIMAL)
-        for var in shared_inputs:
-            java_symbols.define(
-                var.name,
-                type_=NumericType.DECIMAL,
-                min_value=Decimal("0.01"),
-                max_value=Decimal("100.00"),
-            )
-            if var.name.lower() != var.name:
-                lower_info = JavaVariableInfo(
-                    name=var.name,
-                    type_=NumericType.DECIMAL,
-                    min_value=Decimal("0.01"),
-                    max_value=Decimal("100.00"),
-                )
-                java_symbols._variables[var.name.lower()] = lower_info
-
-        # Parse Java
-        java_parser = JavaMathParser(
-            symbol_table=java_symbols,
-            default_type=NumericType.DECIMAL,
-            auto_declare=False,
+        found = check_statement(
+            cobol_statement, java_expression, cobol_vars, dialect=dialect, java_rounding=java_rounding
         )
-        # Rounding to assume when the line itself does not round
-        rounding_modes = {
-            "none": None,
-            "down": RoundingMode.DOWN,
-            "half_up": RoundingMode.HALF_UP,
-        }
-        reading = read_java(java_expression, rounding_modes.get(java_rounding.lower()))
-        java_expr = java_parser.parse(reading.code).expression
-        if reading.rounding is not None:
-            from verify_cbl.ir import RoundingOp
-            java_expr = RoundingOp(operand=java_expr, scale=reading.scale, mode=reading.rounding)
-
-        # Verify
-        config = HybridConfig(z3_timeout_ms=2000, fuzzing_iterations=100_000)
-        engine = HybridEngine(config)
-
-        result = engine.verify_equivalence(
-            expr_a=cobol_expr,
-            expr_b=java_expr,
-            shared_inputs=shared_inputs,
-        )
-
-        # Build response
-        response = {
-            "is_equivalent": result.is_equivalent,
-            "method": result.method.value if result.method else "unknown",
-            "verification_time_ms": result.verification_time_ms,
-        }
-
-        if result.counter_example:
-            ce = result.counter_example
-            response["counter_example"] = {
-                "inputs": {k: str(v) for k, v in ce.inputs.items()},
-                "cobol_output": str(ce.output_a),
-                "java_output": str(ce.output_b),
-                "difference_cents": ce.difference_cents,
-            }
-            response["fix_suggestion"] = (
-                f"Use BigDecimal with RoundingMode.HALF_UP instead of truncation. "
-                f"Example: amount.multiply(rate).setScale(2, RoundingMode.HALF_UP)"
+        response = as_json(found, assume_fits)
+        if response["counter_example"]:
+            written = write_java(
+                cobol_statement, fields_from(cobol_vars), dialect=dialect, drop_digits=not assume_fits
             )
-
+            response["proved_java"] = written.java if written else None
         return response
+    except UNREAD as e:
+        return {"error": str(e), "is_equivalent": False}
 
-    except Exception as e:
+
+async def verify_paragraph(
+    cobol_source: str,
+    java_source: str,
+    method: str,
+    paragraph: str | None = None,
+    result_field: str | None = None,
+    dialect: str = GNUCOBOL,
+    assume_fits: bool = False,
+) -> dict[str, Any]:
+    """Whether a Java method gives the amount that a COBOL paragraph leaves in a field."""
+    try:
+        found = check_paragraph(
+            cobol_source, java_source, method, paragraph=paragraph, field_name=result_field,
+            dialect=dialect,
+        )  # fmt: skip
+        return {"field": found.target, **as_json(found, assume_fits)}
+    except UNREAD as e:
         return {"error": str(e), "is_equivalent": False}
 
 
@@ -198,29 +116,18 @@ async def translate_cobol_statement(
         Translation result with Java code and verification status
     """
     try:
-        from verify_cbl.agent import MockLLM, MigrationAgent
-
-        # Create agent
-        agent = MigrationAgent(
-            llm=MockLLM(),
-            max_attempts=3,
-            verbose=False,
-        )
-
-        # Translate
-        result = agent.translate(cobol_statement, cobol_vars)
-
-        return {
-            "success": result.success,
-            "java_code": result.java_code,
-            "verified": result.success,
-            "self_corrected": result.was_self_corrected,
-            "attempts": result.total_attempts,
-            "method": result.final_method.value if result.final_method else None,
-        }
-
-    except Exception as e:
+        written = write_java(cobol_statement, cobol_vars)
+    except UNREAD as e:
         return {"error": str(e), "success": False}
+    if written is None:
+        return {"error": "no line was proved for this statement", "success": False}
+    return {
+        "success": True,
+        "verified": True,
+        "java_code": written.java,
+        "method": written.check.verdict.how.value,
+        "can_be_too_long_for_the_field": written.check.overflow is not None,
+    }
 
 
 async def analyze_cobol_file(cobol_source: str) -> dict[str, Any]:
@@ -277,6 +184,28 @@ async def analyze_cobol_file(cobol_source: str) -> dict[str, Any]:
         return {"error": str(e), "success": False}
 
 
+_RULES = {
+    "dialect": "The compiler: gnucobol, ibm or ibm-extend. gnucobol if left out",
+    "assume_fits": True,
+}
+
+
+def _schema(required: tuple[str, ...], **properties: str | bool) -> dict[str, Any]:
+    """The JSON schema of a tool. A text is the description of a string."""
+    fits = {
+        "type": "boolean",
+        "description": "Take for granted that the result fits its COBOL field. false if left out",
+    }
+    return {
+        "type": "object",
+        "properties": {
+            name: {"type": "string", "description": text} if isinstance(text, str) else fits
+            for name, text in properties.items()
+        },
+        "required": list(required),
+    }
+
+
 def create_mcp_server() -> "Server":
     """Create the MCP server with verify-cbl tools."""
     if not MCP_AVAILABLE:
@@ -293,42 +222,41 @@ def create_mcp_server() -> "Server":
             Tool(
                 name="verify_cobol_java",
                 description=(
-                    "Verify that COBOL and Java code are semantically equivalent. "
-                    "Detects penny drift caused by rounding differences. "
-                    "Use this to check if a Java translation correctly matches COBOL behavior."
+                    "Prove that a line of Java gives the same amount as a COBOL statement on every "
+                    "input, or find an input where they differ, and a line of Java that is right. "
+                    "A real double, rounding in the middle and PIC overflow are taken into account."
                 ),
-                inputSchema={
-                    "type": "object",
-                    "properties": {
-                        "cobol_statement": {
-                            "type": "string",
-                            "description": "COBOL COMPUTE statement (e.g., 'COMPUTE RESULT ROUNDED = AMOUNT * 0.22.')",
-                        },
-                        "java_expression": {
-                            "type": "string",
-                            "description": "Java expression (e.g., 'double result = amount * 0.22;')",
-                        },
-                        "cobol_vars": {
-                            "type": "string",
-                            "description": "Variable definitions as NAME:PIC (e.g., 'AMOUNT:9(5)V99')",
-                            "default": "",
-                        },
-                        "java_rounding": {
-                            "type": "string",
-                            "enum": ["none", "down", "half_up"],
-                            "description": "Java rounding mode assumption",
-                            "default": "down",
-                        },
-                    },
-                    "required": ["cobol_statement", "java_expression"],
-                },
+                inputSchema=_schema(
+                    ("cobol_statement", "java_expression"),
+                    cobol_statement="Such as 'COMPUTE RESULT ROUNDED = AMOUNT * 0.22.'",
+                    java_expression="One line, such as 'double result = amount * 0.22;'",
+                    cobol_vars="NAME:PIC of each field, such as 'AMOUNT:9(5)V99,RESULT:9(5)V99'",
+                    java_rounding="What the program does later to a line that does not round: none, "
+                    "down, half_up, ... none if left out",
+                    **_RULES,
+                ),
+            ),
+            Tool(
+                name="verify_paragraph",
+                description=(
+                    "The same for a whole COBOL paragraph and a Java method, with IF, EVALUATE and "
+                    "steps in the middle. Takes the two source files as text."
+                ),
+                inputSchema=_schema(
+                    ("cobol_source", "java_source", "method"),
+                    cobol_source="The COBOL source, with its DATA DIVISION",
+                    java_source="The Java class",
+                    method="The name of the Java method",
+                    paragraph="The COBOL paragraph. The first one if left out",
+                    result_field="The COBOL field to compare, when the names do not say it",
+                    **_RULES,
+                ),
             ),
             Tool(
                 name="translate_cobol_statement",
                 description=(
-                    "Translate a COBOL COMPUTE or MOVE statement to Java with formal verification. "
-                    "Uses Z3 SMT solver to ensure the translation is mathematically correct. "
-                    "Returns verified Java code."
+                    "Write the BigDecimal line for a COBOL COMPUTE, ADD, SUBTRACT, MULTIPLY, DIVIDE or "
+                    "MOVE. Returned only when it is proved the same wherever the result fits its field."
                 ),
                 inputSchema={
                     "type": "object",
@@ -370,12 +298,9 @@ def create_mcp_server() -> "Server":
         """Handle tool calls."""
         try:
             if name == "verify_cobol_java":
-                result = await verify_cobol_java(
-                    cobol_statement=arguments["cobol_statement"],
-                    java_expression=arguments["java_expression"],
-                    cobol_vars=arguments.get("cobol_vars", ""),
-                    java_rounding=arguments.get("java_rounding", "down"),
-                )
+                result = await verify_cobol_java(**arguments)
+            elif name == "verify_paragraph":
+                result = await verify_paragraph(**arguments)
             elif name == "translate_cobol_statement":
                 result = await translate_cobol_statement(
                     cobol_statement=arguments["cobol_statement"],

@@ -11,7 +11,7 @@ from fractions import Fraction
 from verify_cbl.exact import cobol as C
 from verify_cbl.exact import java as J
 from verify_cbl.exact import terms as T
-from verify_cbl.exact.cobol import GNUCOBOL, CobolUnread, Field
+from verify_cbl.exact.cobol import GNUCOBOL, Field
 from verify_cbl.exact.java import JavaUnread
 from verify_cbl.exact.prove import Answer, How, Limits, Question, Verdict, decide
 from verify_cbl.exact.terms import Domain, Term
@@ -44,6 +44,8 @@ class Check:
     assumed: tuple[str, ...] = ()
     """Fields nobody gave a PIC for."""
     notes: tuple[str, ...] = ()
+    double: bool = False
+    """Whether the Java result is a `double`, which prints as the shortest number that names it."""
 
     @property
     def same(self) -> bool:
@@ -61,6 +63,14 @@ class Check:
             return self.overflow
         return self.verdict
 
+    @property
+    def only_tried(self) -> bool:
+        """No proof, and no difference on the inputs that were tried."""
+        return self.verdict.answer is Answer.UNKNOWN and self.verdict.tried > 0
+
+    def _java(self, x: Fraction) -> Decimal:
+        return _shortest(x) if self.double else to_decimal(x)
+
     def result(self, assume_fits: bool = False) -> VerificationResult:
         """The same answer, in the shape of `verify_cbl.reporting`."""
         v = self.verdict if assume_fits else self.shown
@@ -74,9 +84,13 @@ class Check:
         example = CounterExample(
             inputs={n: to_decimal(x) for n, x in v.inputs.items()},
             output_a=to_decimal(v.left),
-            output_b=None if v.right is None else to_decimal(v.right),
+            output_b=None if v.right is None else self._java(v.right),
         )
         return VerificationResult.divergent(example, time_ms=ms, stats=stats)
+
+
+def _shortest(x: Fraction) -> Decimal:
+    return Decimal(repr(float(x)))
 
 
 def to_decimal(x: Fraction) -> Decimal:
@@ -85,6 +99,23 @@ def to_decimal(x: Fraction) -> Decimal:
     if "..." not in text and len(text) < 40:
         return Decimal(text)
     return Decimal(x.numerator) / Decimal(x.denominator)
+
+
+def ranges_from(text: str) -> dict[str, tuple[Decimal, Decimal]]:
+    """`"amount:0.01:1000"` as the lowest and highest value of each name."""
+    out = {}
+    for item in re.split(r"[,\s]+", text.strip()):
+        if not item:
+            continue
+        name, *ends = item.split(":")
+        if not ends:
+            continue  # only a name: its whole PIC
+        try:
+            low, high = (Decimal(e) for e in ends)
+        except (ValueError, ArithmeticError):
+            raise CheckError(f"{item!r} is not name:min:max, such as amount:0.01:1000") from None
+        out[name] = (low, high)
+    return out
 
 
 # --- fields and names
@@ -305,7 +336,7 @@ def _compare(  # noqa: PLR0913
     if other is not None and other.load(target) is not machine.load(target):
         second = ask(other, T.either(other.undefined, other.overflow))
         if second.answer is not verdict.answer:
-            verdict = Verdict(Answer.UNKNOWN, How.TRIED, tried=verdict.tried + second.tried)
+            verdict = Verdict(Answer.UNKNOWN, How.TRIED)  # one of the two may well differ
             notes.append(
                 "It depends on one more decimal that IBM may keep in the middle for ROUNDED: "
                 "the manual does not say when."
@@ -321,7 +352,7 @@ def _compare(  # noqa: PLR0913
         notes.append(
             "The Java result is a double: the same amount within a thousandth of its last decimal."
         )
-    return Check(target, verdict, overflow, machine.dialect, tuple(assumed), tuple(notes))
+    return Check(target, verdict, overflow, machine.dialect, tuple(assumed), tuple(notes), value.type == "double")
 
 
 # --- COBOL against itself

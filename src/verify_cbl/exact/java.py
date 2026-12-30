@@ -434,10 +434,13 @@ def read_method(source: str, name: str) -> MethodSource:
     return MethodSource(name, kind, tuple(parameters), reader.block())
 
 
+_CLASSES = ("Math", "BigDecimal", "RoundingMode", "MathContext")
+
+
 def names_of(node: object) -> set[str]:
     """Every plain name in a tree."""
     if isinstance(node, Id):
-        return {node.name} if "." not in node.name else set()
+        return {node.name} if "." not in node.name and node.name not in _CLASSES else set()
     if isinstance(node, (tuple, list)):
         return set().union(*(names_of(n) for n in node)) if node else set()
     if isinstance(node, Set):
