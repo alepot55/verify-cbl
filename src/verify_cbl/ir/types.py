@@ -46,8 +46,9 @@ class RoundingMode(str, Enum):
     """
     Rounding modes for precision control.
 
-    HALF_UP: Round towards nearest, ties go up (COBOL ROUNDED default)
+    HALF_UP: Round towards nearest, ties go away from zero (COBOL ROUNDED default)
     HALF_EVEN: Banker's rounding, ties go to nearest even
+    HALF_CEILING: Ties go towards positive infinity (Java Math.round). Not a java.math.RoundingMode
     DOWN: Truncation towards zero (Java integer cast)
     UP: Round away from zero
     FLOOR: Round towards negative infinity
@@ -56,6 +57,7 @@ class RoundingMode(str, Enum):
 
     HALF_UP = "half_up"
     HALF_EVEN = "half_even"
+    HALF_CEILING = "half_ceiling"
     DOWN = "down"
     UP = "up"
     FLOOR = "floor"

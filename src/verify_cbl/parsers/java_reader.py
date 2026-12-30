@@ -74,6 +74,8 @@ def _rounding_calls(code: str) -> Iterator[_Call]:
 
 def _mode(argument: str) -> RoundingMode | None:
     name = re.sub(r"^(?:RoundingMode\.|BigDecimal\.ROUND_)", "", argument)
+    if name == RoundingMode.HALF_CEILING.name:  # Math.round, not a java.math.RoundingMode
+        return None
     return RoundingMode.__members__.get(name)
 
 

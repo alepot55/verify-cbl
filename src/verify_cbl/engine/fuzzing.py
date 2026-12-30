@@ -8,9 +8,18 @@ semantics empirically.
 
 from __future__ import annotations
 
+import math
 import random
 from dataclasses import dataclass
-from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
+from decimal import (
+    ROUND_CEILING,
+    ROUND_DOWN,
+    ROUND_FLOOR,
+    ROUND_HALF_EVEN,
+    ROUND_HALF_UP,
+    ROUND_UP,
+    Decimal,
+)
 from typing import Callable
 
 from verify_cbl.ir import (
@@ -46,6 +55,23 @@ class InputSpec:
         max_int = int(self.max_value * scale)
         random_int = random.randint(min_int, max_int)
         return Decimal(random_int) / Decimal(scale)
+
+
+_DECIMAL_ROUNDING = {
+    RoundingMode.HALF_UP: ROUND_HALF_UP,
+    RoundingMode.HALF_EVEN: ROUND_HALF_EVEN,
+    RoundingMode.DOWN: ROUND_DOWN,
+    RoundingMode.UP: ROUND_UP,
+    RoundingMode.FLOOR: ROUND_FLOOR,
+    RoundingMode.CEILING: ROUND_CEILING,
+}
+
+
+def _round_decimal(value: Decimal, step: Decimal, mode: RoundingMode) -> Decimal:
+    """Round to a multiple of step, a power of ten."""
+    if mode is RoundingMode.HALF_CEILING:
+        return (value + step / 2).quantize(step, rounding=ROUND_FLOOR)
+    return value.quantize(step, rounding=_DECIMAL_ROUNDING[mode])
 
 
 def _compile_expr_decimal(expr: Expression) -> Callable[[dict[str, Decimal]], Decimal]:
@@ -146,19 +172,11 @@ def _compile_expr_decimal(expr: Expression) -> Callable[[dict[str, Decimal]], De
         scale = expr.scale
         mode = expr.mode
 
-        # Map RoundingMode to Decimal rounding
-        decimal_rounding = {
-            RoundingMode.HALF_UP: ROUND_HALF_UP,
-            RoundingMode.DOWN: ROUND_DOWN,
-            RoundingMode.FLOOR: ROUND_DOWN,  # Simplified
-            RoundingMode.CEILING: ROUND_HALF_UP,  # Simplified
-        }.get(mode, ROUND_HALF_UP)
-
         quantize_str = Decimal(10) ** -scale  # e.g., 0.01 for scale=2
 
         def round_fn(inputs: dict[str, Decimal]) -> Decimal:
             value = operand_fn(inputs)
-            return value.quantize(quantize_str, rounding=decimal_rounding)
+            return _round_decimal(value, quantize_str, mode)
 
         return round_fn
 
@@ -179,7 +197,7 @@ def _compile_expr_decimal(expr: Expression) -> Callable[[dict[str, Decimal]], De
 
         elif func_name == "INTEGER":
             def integer_fn(inputs: dict[str, Decimal]) -> Decimal:
-                return Decimal(int(arg_fns[0](inputs)))
+                return _round_decimal(arg_fns[0](inputs), Decimal(1), RoundingMode.FLOOR)
             return integer_fn
 
         elif func_name == "ANNUITY":
@@ -320,23 +338,11 @@ def _compile_expr_float(expr: Expression) -> Callable[[dict[str, float]], float]
 
         multiplier = 10.0**scale
 
-        if mode == RoundingMode.DOWN:
-            # Truncation (toward zero)
-            def round_down_fn(inputs: dict[str, float]) -> float:
-                value = operand_fn(inputs)
-                scaled = value * multiplier
-                # Truncate toward zero
-                truncated = int(scaled) if scaled >= 0 else -int(-scaled)
-                return truncated / multiplier
+        def round_fn(inputs: dict[str, float]) -> float:
+            scaled = Decimal(operand_fn(inputs) * multiplier)
+            return float(_round_decimal(scaled, Decimal(1), mode)) / multiplier
 
-            return round_down_fn
-        else:
-            # HALF_UP and others
-            def round_half_up_fn(inputs: dict[str, float]) -> float:
-                value = operand_fn(inputs)
-                return round(value * multiplier) / multiplier
-
-            return round_half_up_fn
+        return round_fn
 
     elif isinstance(expr, FunctionCall):
         func_name = expr.function_name.upper()
@@ -354,7 +360,7 @@ def _compile_expr_float(expr: Expression) -> Callable[[dict[str, float]], float]
 
         elif func_name == "INTEGER":
             def integer_fn(inputs: dict[str, float]) -> float:
-                return float(int(arg_fns[0](inputs)))
+                return float(math.floor(arg_fns[0](inputs)))
             return integer_fn
 
         elif func_name == "ANNUITY":

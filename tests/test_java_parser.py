@@ -289,7 +289,7 @@ class TestJavaParserMathMethods:
         expr = parser.parse_expression("Math.round(x)")
 
         assert isinstance(expr, RoundingOp)
-        assert expr.mode == RoundingMode.HALF_UP
+        assert expr.mode == RoundingMode.HALF_CEILING
         assert expr.scale == 0
 
     def test_math_floor(self) -> None:
@@ -392,7 +392,7 @@ class TestJavaRoundingPatterns:
 
         assert isinstance(expr, RoundingOp)
         assert expr.scale == 2
-        assert expr.mode == RoundingMode.HALF_UP
+        assert expr.mode == RoundingMode.HALF_CEILING
 
     def test_parse_math_floor_pattern(self) -> None:
         """Parse Math.floor(x * 100) / 100 pattern."""
@@ -400,7 +400,7 @@ class TestJavaRoundingPatterns:
 
         assert isinstance(expr, RoundingOp)
         assert expr.scale == 2
-        assert expr.mode == RoundingMode.DOWN
+        assert expr.mode == RoundingMode.FLOOR
 
 
 class TestJavaCOBOLIntegration:
