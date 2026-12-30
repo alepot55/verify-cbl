@@ -581,14 +581,9 @@ class MigrationAgent:
             final_match = setscale_matches[-1]
             scale = int(final_match.group(1))
             mode_str = final_match.group(2)
-            if mode_str == "HALF_UP":
-                rounding_mode = RoundingMode.HALF_UP
-            elif mode_str == "DOWN":
-                rounding_mode = RoundingMode.DOWN
-            elif mode_str == "FLOOR":
-                rounding_mode = RoundingMode.FLOOR
-            elif mode_str == "CEILING":
-                rounding_mode = RoundingMode.CEILING
+            if mode_str not in RoundingMode.__members__:
+                return None
+            rounding_mode = RoundingMode[mode_str]
         else:
             # Fallback: check for any rounding mode mention
             if "RoundingMode.DOWN" in java_code or "ROUND_DOWN" in java_code:

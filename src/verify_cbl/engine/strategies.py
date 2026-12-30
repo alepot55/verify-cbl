@@ -15,6 +15,40 @@ import z3
 from verify_cbl.ir.types import BinaryOperator, NumericType, RoundingMode, UnaryOperator
 
 
+def _round_to_int(value: z3.ArithRef, mode: RoundingMode) -> z3.ArithRef:
+    """
+    Round a Z3 Real to a Z3 Int.
+
+    `z3.ToInt` is the floor, also below zero. The modes that look the same on both
+    sides of zero round the absolute value and put the sign back.
+    """
+    half = z3.RealVal("1/2")
+
+    def ceiling(x: z3.ArithRef) -> z3.ArithRef:
+        return -z3.ToInt(-x)
+
+    match mode:
+        case RoundingMode.DOWN:
+            return z3.If(value >= 0, z3.ToInt(value), ceiling(value))
+        case RoundingMode.UP:
+            return z3.If(value >= 0, ceiling(value), z3.ToInt(value))
+        case RoundingMode.FLOOR:
+            return z3.ToInt(value)
+        case RoundingMode.CEILING:
+            return ceiling(value)
+        case RoundingMode.HALF_UP:
+            return z3.If(value >= 0, z3.ToInt(value + half), ceiling(value - half))
+        case RoundingMode.HALF_CEILING:
+            return z3.ToInt(value + half)
+        case RoundingMode.HALF_EVEN:
+            # Rounding a tie up gives the odd neighbour half of the times: step back.
+            nearest = z3.ToInt(value + half)
+            is_tie = z3.ToReal(nearest) == value + half
+            return z3.If(z3.And(is_tie, nearest % 2 != 0), nearest - 1, nearest)
+        case _:
+            raise ValueError(f"Unknown rounding mode: {mode}")
+
+
 class TypeStrategy(ABC):
     """
     Abstract base for type-specific Z3 transpilation strategies.
@@ -140,65 +174,7 @@ class DecimalStrategy(TypeStrategy):
         multiplier = z3.RealVal(10**scale)
         scaled = expr * multiplier
 
-        match mode:
-            case RoundingMode.DOWN:
-                # Truncation towards zero
-                # z3.ToInt() does floor, so for negative non-integers we need ceiling
-                int_part = z3.ToInt(scaled)
-                rounded = z3.If(
-                    scaled >= 0,
-                    z3.ToReal(int_part),
-                    z3.If(
-                        z3.ToReal(int_part) == scaled,
-                        z3.ToReal(int_part),  # Already integer
-                        z3.ToReal(int_part + 1),  # Ceiling for negative non-integers
-                    ),
-                )
-            case RoundingMode.HALF_UP:
-                # Round half away from zero
-                # Positive: floor(x + 0.5)
-                # Negative: ceiling(x - 0.5) = -floor(-(x - 0.5))
-                neg_int_part = z3.ToInt(scaled - z3.RealVal("1/2"))
-                rounded = z3.If(
-                    scaled >= 0,
-                    z3.ToReal(z3.ToInt(scaled + z3.RealVal("1/2"))),
-                    z3.If(
-                        z3.ToReal(neg_int_part) == scaled - z3.RealVal("1/2"),
-                        z3.ToReal(neg_int_part),  # Exact, no adjustment
-                        z3.ToReal(neg_int_part + 1),  # Ceiling
-                    ),
-                )
-            case RoundingMode.HALF_EVEN:
-                # Banker's rounding (approximation using HALF_UP for simplicity)
-                # TODO: Implement true half-even when Z3 supports it better
-                rounded = z3.If(
-                    scaled >= 0,
-                    z3.ToReal(z3.ToInt(scaled + z3.RealVal("1/2"))),
-                    z3.ToReal(z3.ToInt(scaled - z3.RealVal("1/2"))),
-                )
-            case RoundingMode.FLOOR:
-                rounded = z3.ToReal(z3.ToInt(scaled))
-            case RoundingMode.CEILING:
-                int_part = z3.ToInt(scaled)
-                rounded = z3.If(
-                    z3.ToReal(int_part) == scaled,
-                    z3.ToReal(int_part),
-                    z3.ToReal(int_part + 1),
-                )
-            case RoundingMode.UP:
-                # Round away from zero
-                int_part = z3.ToInt(scaled)
-                rounded = z3.If(
-                    z3.ToReal(int_part) == scaled,
-                    z3.ToReal(int_part),
-                    z3.If(
-                        scaled >= 0,
-                        z3.ToReal(int_part + 1),
-                        z3.ToReal(int_part - 1),
-                    ),
-                )
-
-        return rounded / multiplier
+        return z3.ToReal(_round_to_int(scaled, mode)) / multiplier
 
     def to_real(self, expr: z3.ArithRef) -> z3.ArithRef:
         return expr  # Already Real
@@ -287,31 +263,7 @@ class Float64Strategy(TypeStrategy):
         multiplier = z3.RealVal(10**scale)
         scaled = real_expr * multiplier
 
-        match mode:
-            case RoundingMode.DOWN:
-                rounded_int = z3.ToInt(scaled)
-            case RoundingMode.HALF_UP | RoundingMode.HALF_EVEN:
-                rounded_int = z3.If(
-                    scaled >= 0,
-                    z3.ToInt(scaled + z3.RealVal("1/2")),
-                    z3.ToInt(scaled - z3.RealVal("1/2")),
-                )
-            case RoundingMode.FLOOR:
-                rounded_int = z3.ToInt(scaled)
-            case RoundingMode.CEILING:
-                int_part = z3.ToInt(scaled)
-                rounded_int = z3.If(
-                    z3.ToReal(int_part) == scaled,
-                    int_part,
-                    int_part + 1,
-                )
-            case RoundingMode.UP:
-                int_part = z3.ToInt(scaled)
-                rounded_int = z3.If(
-                    z3.ToReal(int_part) == scaled,
-                    int_part,
-                    z3.If(scaled >= 0, int_part + 1, int_part - 1),
-                )
+        rounded_int = _round_to_int(scaled, mode)
 
         # Convert back to FP (this can introduce additional FP error)
         rounded_real = z3.ToReal(rounded_int) / multiplier

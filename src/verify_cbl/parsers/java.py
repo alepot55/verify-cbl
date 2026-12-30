@@ -801,9 +801,8 @@ class JavaMathParser:
             self._expect(JavaTokenType.LPAREN, "Expected '(' after 'round'")
             arg = self._parse_expression()
             self._expect(JavaTokenType.RPAREN, "Expected ')' after argument")
-            # Math.round() returns long, rounds half up
-            # For penny detection, we model this as rounding to 0 decimal places
-            return RoundingOp(operand=arg, scale=0, mode=RoundingMode.HALF_UP)
+            # Math.round(x) is floor(x + 1/2): -2.5 gives -2, where HALF_UP gives -3
+            return RoundingOp(operand=arg, scale=0, mode=RoundingMode.HALF_CEILING)
 
         if self._check(JavaTokenType.FLOOR):
             self._advance_token()
@@ -890,14 +889,14 @@ def parse_java_rounding_pattern(source: str, scale: int = 2) -> Expression:
         inner_match = re.search(r"Math\.round\((.+?)\s*\*\s*100\)", source, re.IGNORECASE)
         if inner_match:
             inner_expr = parser.parse_expression(inner_match.group(1))
-            return RoundingOp(operand=inner_expr, scale=scale, mode=RoundingMode.HALF_UP)
+            return RoundingOp(operand=inner_expr, scale=scale, mode=RoundingMode.HALF_CEILING)
 
     # Pattern: Math.floor(x * 100) / 100
     if "math.floor" in source_lower and "100" in source_lower:
         inner_match = re.search(r"Math\.floor\((.+?)\s*\*\s*100\)", source, re.IGNORECASE)
         if inner_match:
             inner_expr = parser.parse_expression(inner_match.group(1))
-            return RoundingOp(operand=inner_expr, scale=scale, mode=RoundingMode.DOWN)
+            return RoundingOp(operand=inner_expr, scale=scale, mode=RoundingMode.FLOOR)
 
     # Default: parse as-is
     return parser.parse_expression(source)
