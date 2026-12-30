@@ -1,95 +1,14 @@
-# Benchmark Suite - verify-cbl
+# Benchmarks
 
-## Results Summary
+| Command | What it measures | Recorded in |
+| --- | --- | --- |
+| `python -m benchmarks.runner` | 42 COBOL statements against the same ones without `ROUNDED` | `results/pairs.json` |
+| `python -m benchmarks.seeded` | Lines of Java with one rounding or precision fault seeded in each | `results/seeded.json` |
 
-| Metric | Original (Z3 only) | Optimized (Hybrid) |
-|--------|-------------------|-------------------|
-| Success Rate | 48% | 100% |
-| Accuracy | 100% | **100%** |
-| Timeouts | 22/42 | 0/42 |
-| Avg Time | ~5000ms | ~1200ms |
+`seeded` needs GnuCOBOL and a JDK: every difference it reports is run on both. With `--old DIR` it asks
+the same questions to another checkout. The recorded run asked version 0.2.0, commit `25e9ae1`.
 
-## Key Findings
+`results/benchmark_results.json` and `results/optimized_benchmark_results.json` are the runs of
+version 0.1 on the 42 pairs, with inputs from 0.01 to 100. They cannot be repeated from this version.
 
-### Z3 Value-Add
-- **+40.5% accuracy** vs pure LLM approach
-- **71% of LLM errors** caught by Z3 verification
-- **100% recall**: No real drift goes undetected
-
-### Technical Validation
-```
-Parse Success:        100% (42/42)
-Verification Success: 100% (42/42) with HybridEngine
-Accuracy:             100% (42/42)
-Recall:               100% (critical for financial compliance)
-F1 Score:             1.0
-```
-
-## Files
-
-- `cases.py` - Test case definitions (42 cases across 10 categories)
-- `runner.py` - Main benchmark runner with engine comparison
-- `profile.py` - Performance profiling utilities
-
-## Running Benchmarks
-
-```bash
-# Run benchmark suite
-uv run python -m benchmarks.runner
-
-# Quiet mode (results only)
-uv run python -m benchmarks.runner --quiet
-
-# Compare Original vs Hybrid engine
-uv run python -m benchmarks.runner --compare
-
-# Run profiling
-uv run python -m benchmarks.profile
-```
-
-## Test Case Categories
-
-1. **basic** - Simple arithmetic operations
-2. **rounding** - ROUNDED phrase with HALF_UP
-3. **multiplication** - Product calculations
-4. **division** - Division with potential drift
-5. **financial** - Interest, compound calculations
-6. **complex** - Multi-operand expressions
-7. **payroll** - Salary/deduction calculations
-8. **edge** - Edge cases (unary minus, zeros)
-9. **precision** - High-precision scenarios
-10. **negative** - Negative number handling
-
-## Architecture
-
-```
-COBOL COMPUTE        Z3 Verification      Result
-     |                     |                |
-     v                     v                v
-[Parser] -----> [IR] --> [HybridEngine] --> [VerificationResult]
-                          /    \
-                         /      \
-                    [Z3 SMT]  [RoundingFuzzer]
-                    (formal)   (fallback)
-```
-
-### HybridEngine Strategy
-
-1. **Cache check** - Previously verified expressions
-2. **Z3 SMT** (2s timeout) - Formal verification
-3. **RoundingFuzzer** (fallback) - Monte Carlo with 50K iterations
-4. **Result caching** - Store for future queries
-
-## Performance Optimization
-
-The HybridEngine achieved:
-- **0 timeouts** (vs 22 with pure Z3)
-- **2.3x faster** average verification time
-- **100% accuracy** on all 42 test cases
-
-Key optimizations:
-- Reduced Z3 timeout (5s -> 2s)
-- RoundingFuzzer fallback for complex cases
-- Proper `decimal_places` constraint from PIC clauses
-- Fixed Z3 rounding encoding for negative numbers (HALF_UP and DOWN)
-- Result caching for repeated patterns
+No Java written by a person or by a language model is among the inputs of either benchmark.

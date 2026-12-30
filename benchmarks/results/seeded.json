@@ -1,0 +1,34 @@
+{
+  "statements": 156,
+  "faults": 821,
+  "answers": {
+    "equal": 302,
+    "different": 481,
+    "unknown": 38
+  },
+  "proved_by": {
+    "algebra": 301,
+    "every input": 1
+  },
+  "differences_confirmed_by_the_compilers": 481,
+  "differences_a_random_test_shows_and_verify_cbl_does_not": 0,
+  "missed_by_random_tests": {
+    "100": 229,
+    "1000": 168,
+    "10000": 125
+  },
+  "differences_tried_with_random_tests": 465,
+  "median_ms": 14.2,
+  "slowest_ms": 10974,
+  "old": {
+    "different, in fact different": 92,
+    "different, in fact equal": 1,
+    "different, in fact unknown": 2,
+    "equal, in fact different": 12,
+    "equal, in fact equal": 103,
+    "equal, in fact unknown": 3,
+    "refused, in fact different": 185,
+    "refused, in fact equal": 107,
+    "refused, in fact unknown": 18
+  }
+}

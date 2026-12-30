@@ -494,11 +494,12 @@ Java statement:"""
                     was_verified=True,
                     verification_passed=True,
                     line_number=stmt.line_number,
+                    overflow_risk=agent_result.has_overflow_risk,
                 )
                 result.blocks.append(block)
 
-                # Add comment showing verification
-                return f"// VERIFIED: {stmt.text}\n{java_code}"
+                said = "VERIFIED" if proved else "NO DIFFERENCE FOUND, not proved"
+                return f"// {said}: {stmt.text}\n{java_code}"
 
             else:
                 # Verification failed - use LLM fallback with fuzzing verification (P0.2)
@@ -528,7 +529,7 @@ Java statement:"""
                 result.blocks.append(block)
 
                 if fuzzing_passed:
-                    return f"// FUZZING VERIFIED: {stmt.text}\n{fallback}"
+                    return f"// NO DIFFERENCE FOUND, not proved: {stmt.text}\n{fallback}"
                 else:
                     return f"// WARNING: LLM output NOT verified\n// COBOL: {stmt.text}\n{fallback}"
 

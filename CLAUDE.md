@@ -32,12 +32,27 @@ Usa queste skill quando lavori su questo progetto (invocale con `/skill-name`):
 
 ## Project Overview
 
-**verify-cbl** is a neuro-symbolic formal verification engine for COBOL-to-Java migration that detects **penny drift** (rounding differences between COBOL and Java calculations). It combines:
-- **Z3 SMT Solver** for formal mathematical proof
-- **Monte Carlo Fuzzing** as fallback when Z3 times out
-- **LLM-powered translation** with self-correcting verification feedback
+**verify-cbl** checks that a COBOL calculation and its Java translation give the same amount on every value the fields can hold, and writes the Java line already proved. It reads both sides with the arithmetic they really have (PIC, dropped digits, `BigDecimal` scales, real `double`), then decides: chosen inputs, algebra, every input when they are few, Z3.
 
-**What it does not do:** measure how often a language model translates correctly. The 42 benchmark pairs are written by hand, and part of the answers rest on random inputs, not on a proof. The limits are in `README.md`: a change of behaviour changes that list too.
+**What it does not do:** measure how often a language model translates correctly. The rules of IBM come from the manual and were never run on z/OS. The limits are in `README.md`: a change of behaviour changes that list too.
+
+## The check: `src/verify_cbl/exact`
+
+Everything that says "the same" goes through here: `check`, `check-method`, `verify-file`, `compare`, `batch`, the API, the MCP server, the agent and the translator.
+
+| File | What it holds |
+| --- | --- |
+| `cobol.py`, `java.py` | Read the two sides and compute them into one tree (`terms.py`). What is not known raises `CobolUnread` or `JavaUnread`, never an answer |
+| `algebra.py` | Ranges, supposed conditions, and the simplification that closes most proofs |
+| `sweep.py`, `fast.py` | Every input at once with numpy, or one at a time |
+| `prove.py` | `decide`: inputs first, then the proof, one case at a time |
+| `check.py`, `program.py`, `write.py` | One statement, one paragraph, and the Java line for a statement |
+| `oracle.py` | Runs the real `cobc` and `java` |
+
+- **A proof that is false is the worst bug.** After a change in this folder: `python -m tests.random_lines cobol 1 2`, `java 1 2` and `proofs 1 2 3 4`. They compare with GnuCOBOL, with the JVM and with every input. Take new seeds.
+- `Limits.more_tries` runs only when there is no proof. "Not decided" is an honest answer: do not turn it into "the same".
+- `engine/` and `ir/` are the first version, on ranges given by hand, with exact arithmetic. No command uses them for an answer.
+- No amount of money, rate of error or saving is ever estimated: the euro figures and the simulated demo were removed for that.
 
 ## Quick Commands
 
@@ -48,8 +63,9 @@ uv run pytest tests/ -v
 # Run specific test file
 uv run pytest tests/test_parser.py -v
 
-# Run benchmarks
-uv run python -m benchmarks.runner --quiet
+# Run benchmarks: the 42 pairs, and the seeded faults (needs GnuCOBOL and a JDK)
+uv run python -m benchmarks.runner
+uv run python -m benchmarks.seeded
 
 # Run demo (Streamlit)
 uv run streamlit run demo/streamlit_app.py
@@ -68,17 +84,7 @@ uv run verify-cbl translate input.cbl output.java
 
 Interactive web UI for COBOL→Java translation with visual verification reports.
 
-**Features:**
-- Upload COBOL files or paste code directly
-- Select from example industrial cases
-- Real-time Z3/Fuzzing verification
-- **Math Verification Rate**: Shows `verified_math / total_math` (excludes CALL, DISPLAY, MOVE)
-- **Financial Impact Analysis**: Compares verify-cbl vs standard LLM translation
-
-**Financial Impact Model:**
-- Baseline: Standard LLM translation has ~8% error rate (configurable)
-- verify-cbl: Verified statements have 0% error (mathematical proof)
-- Shows annual risk reduction and audit cost avoidance
+Upload or paste a COBOL file, see the Java and what is proved. `verify-cbl demo-web` is the lighter page, at `/try` of the API.
 
 ## Directory Structure
 
@@ -115,7 +121,8 @@ verify-cbl/
 │   │       ├── ollama.py        # OllamaLLM (local)
 │   │       ├── openai.py        # OpenAILLM
 │   │       └── anthropic.py     # AnthropicLLM
-│   ├── engine/                  # Verification engines
+│   ├── exact/                   # The check (see above)
+│   ├── engine/                  # First version, kept as a library
 │   │   ├── symbolic.py          # Z3 SMT solver
 │   │   ├── fuzzing.py           # Monte Carlo fuzzing
 │   │   ├── hybrid.py            # Combined strategy
@@ -144,8 +151,11 @@ verify-cbl/
 │   │   └── naming.py            # COBOL→Java name conversion
 │   ├── reporting/               # Output & results
 │   └── compare/                 # COBOL vs Java comparison
-├── tests/                       # Test suite 
+├── tests/                       # Test suite
 │   ├── conftest.py              # Shared fixtures (engines, symbols)
+│   ├── test_exact.py            # The check, against the compilers
+│   ├── random_lines.py          # The random formulas it uses
+│   ├── test_interfaces.py       # Commands, API, MCP, agent
 │   ├── test_parser.py           # COBOL parser tests
 │   ├── test_java_parser.py      # Java parser tests
 │   ├── test_bigdecimal_simplifier.py  # Simplifier tests (40 tests)
@@ -163,30 +173,8 @@ verify-cbl/
 ├── demo/                        # Streamlit web demo
 └── benchmarks/                  # Performance benchmarks
     ├── cases.py                 # 42 test cases
-    ├── runner.py                # Benchmark runner
-    └── profile.py               # Performance profiling
-```
-
-## Architecture
-
-```
-User Input (COBOL + Java)
-         ↓
-    [Lexer/Tokenizer]
-         ↓
-    [Parser] → IR (Expression Tree)
-         ↓
-    [SymbolTable]
-         ↓
-[HybridEngine]
-    ├── [Cache Check]
-    ├── [Z3 SMT] (2s timeout)
-    └── [Fuzzing Fallback] (50k iterations)
-         ↓
-[VerificationResult]
-    ├── is_equivalent (boolean)
-    ├── counter_example (if drift)
-    └── method (FORMAL/FUZZING/HYBRID)
+    ├── runner.py                # The 42 pairs
+    └── seeded.py                # Seeded rounding faults, confirmed by the compilers
 ```
 
 ## Key Modules
@@ -321,7 +309,7 @@ COMPUTE PAYMENT = FUNCTION PRESENT-VALUE(INTEREST VALUE-AMOUNT(ALL)).
   - Category-specific fix instructions on retries
   - Examples for nested division patterns and exponentiation
   - Warnings against `.pow()` with BigDecimal and `.doubleValue()`
-  - High intermediate precision (20 decimals) for division operations
+  - Division in the middle with 40 decimals and `RoundingMode.DOWN`
 
   **Auto-Corrections (Post-LLM Processing):**
   - `.pow(years)` → `.pow(years.intValue())` for integer exponents
@@ -638,9 +626,8 @@ uv run pytest tests/test_compare.py -v        # Compare module (matcher, reports
 uv run pytest tests/test_translator.py -v     # Translator module (53 tests)
 
 # Run benchmarks
-uv run python -m benchmarks.runner --quiet
-uv run python -m benchmarks.runner --compare  # Compare engines
-uv run python -m benchmarks.profile           # Profile performance
+uv run python -m benchmarks.runner
+uv run python -m benchmarks.seeded --json benchmarks/results/seeded.json
 ```
 
 **Shared Fixtures (conftest.py):**
@@ -752,11 +739,11 @@ The rounding mode is extracted from the **FINAL** `setScale()` call:
 
 ```java
 // This code has BOTH HALF_UP and DOWN:
-amount.divide(count, 20, RoundingMode.HALF_UP)  // intermediate precision
+amount.divide(count, 40, RoundingMode.DOWN)  // the digits GnuCOBOL keeps
       .setScale(2, RoundingMode.DOWN);          // FINAL rounding
 
 // The agent detects DOWN as the final mode (correct for no ROUNDED)
-// Intermediate HALF_UP is ignored - it's just for precision
+// A division in the middle that rounds, or keeps 20 decimals, can move the last cent: use 40, DOWN
 ```
 
 **CRITICAL**: The final `setScale()` determines COBOL equivalence:
@@ -779,7 +766,7 @@ class VerificationResult:
 ## Error Handling
 
 - **Parse errors:** Raise `CobolParseError` or `JavaParseError` with line/column
-- **Verification timeout:** Falls back to fuzzing (50k iterations)
+- **No proof:** the answer is unknown, never equal
 - **Counter-example found:** Returns `VerificationResult` with drift details
 - **Agent failure:** Returns `TranslationResult` with `error_message` field
 
@@ -805,7 +792,7 @@ streamlit>=1.32.0      # Web demo
 4. **Left-to-right evaluation:** `A - B - C` = `A.subtract(B).subtract(C)`
 5. **Scale from PIC clause:** Extract decimal places from target variable
 6. **Exponentiation:** Use `.pow(var.intValue())` for COBOL `**` operator
-7. **Final setScale matters:** Intermediate divisions can use HALF_UP for precision
+7. **Final setScale matters:** A division in the middle is `divide(x, 40, RoundingMode.DOWN)`: with `20, HALF_UP` some inputs are a cent off
 8. **Integer PIC constraints:** PIC 9(n) without V = integer values only
 9. **Verify before commit:** Run `uv run pytest tests/ -v`
 10. **Test industrial cases:** Complex real-world scenarios in `tests/industrial_cases/`

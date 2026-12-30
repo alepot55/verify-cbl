@@ -68,3 +68,4 @@ output/
 
 # Claude Code
 .claude/
+!demo/*.java

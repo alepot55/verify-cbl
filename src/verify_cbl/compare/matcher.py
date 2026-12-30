@@ -23,8 +23,6 @@ from verify_cbl.scanners.data_division import ScanResult
 from verify_cbl.scanners.java_extractor import (
     JavaArithmeticStatement,
     JavaExtractionResult,
-    cobol_to_java_name,
-    java_to_cobol_name,
 )
 
 
@@ -35,6 +33,12 @@ class MatchConfidence(Enum):
     MEDIUM = auto()  # Variables overlap significantly
     LOW = auto()  # Some variables overlap
     NONE = auto()  # No match found
+
+
+def _key(name: str) -> str:
+    """WS-STEP-1, step1 and wsStep1 are one name."""
+    plain = re.sub(r"[^a-z0-9]", "", name.lower().removeprefix("this."))
+    return plain.removeprefix("ws") or plain
 
 
 @dataclass
@@ -171,83 +175,61 @@ class StatementMatcher:
         Returns:
             List of matched pairs.
         """
-        matched: list[MatchedPair] = []
-        used_java: set[int] = set()
+        written = [
+            (text, line, found.group(1).upper())
+            for text, line in sorted(cobol_statements, key=lambda s: s[1])
+            if (found := self.COMPUTE_PATTERN.search(text))
+        ]
+        targets = {_key(target) for _, _, target in written}
 
-        for cobol_stmt, cobol_line in cobol_statements:
-            # Parse COBOL statement to get target variable
-            compute_match = self.COMPUTE_PATTERN.search(cobol_stmt)
-            if not compute_match:
-                continue
+        fields = {_key(v.name) for v in cobol_result.variables}
+        lines = sorted(java_result.statements, key=lambda java: java.line_number)
 
-            target_cobol = compute_match.group(1).upper()
-            target_java = cobol_to_java_name(target_cobol)
-
-            # Find best matching Java statement
-            best_match: JavaArithmeticStatement | None = None
-            best_confidence = MatchConfidence.NONE
-            best_shared_vars: set[str] = set()
-
-            for java_stmt in java_result.statements:
-                if java_stmt.line_number in used_java:
-                    continue
-
-                # Check target variable match
-                java_target_cobol = java_to_cobol_name(java_stmt.target)
-
-                confidence = MatchConfidence.NONE
-                shared_vars: set[str] = set()
-
-                if java_target_cobol == target_cobol:
+        # Every possible pair, the most certain first: the same result field before shared inputs,
+        # and between two lines that write the same field the one with the same inputs.
+        possible = []
+        for c, (text, _, target) in enumerate(written):
+            inputs = {_key(n): n for n in self._extract_cobol_vars(text) if n != target}
+            for j, java in enumerate(lines):
+                java_target = _key(java.target)
+                read = {_key(n) for n in java.inferred_cobol_vars} & (fields | inputs.keys())
+                shared = {name for key, name in inputs.items() if key in read}
+                overlap = len(shared) / max(len(inputs), len(read), 1)
+                if java_target == _key(target):
                     confidence = MatchConfidence.HIGH
-                    shared_vars = java_stmt.inferred_cobol_vars
+                elif java_target in targets:
+                    continue  # the line of another statement
+                elif overlap >= 0.7:
+                    confidence = MatchConfidence.MEDIUM
+                elif overlap >= 0.3:
+                    confidence = MatchConfidence.LOW
                 else:
-                    # Check variable overlap
-                    cobol_vars = self._extract_cobol_vars(cobol_stmt)
-                    shared_vars = cobol_vars & java_stmt.inferred_cobol_vars
+                    continue
+                possible.append((confidence.value, -overlap, c, j, confidence, shared))
+        possible.sort(key=lambda p: p[:4])
 
-                    overlap_ratio = len(shared_vars) / max(
-                        len(cobol_vars), len(java_stmt.inferred_cobol_vars), 1
-                    )
+        chosen: dict[int, tuple[JavaArithmeticStatement, MatchConfidence, set[str]]] = {}
+        used: set[int] = set()
+        for _, _, c, j, confidence, shared in possible:
+            if c not in chosen and j not in used:
+                used.add(j)
+                chosen[c] = (lines[j], confidence, shared)
 
-                    if overlap_ratio >= 0.7:
-                        confidence = MatchConfidence.MEDIUM
-                    elif overlap_ratio >= 0.3:
-                        confidence = MatchConfidence.LOW
-
-                if confidence.value < best_confidence.value:  # Lower is better
-                    best_confidence = confidence
-                    best_match = java_stmt
-                    best_shared_vars = shared_vars
-
-            if best_match and best_confidence != MatchConfidence.NONE:
-                used_java.add(best_match.line_number)
-                matched.append(
-                    MatchedPair(
-                        cobol_statement=cobol_stmt,
-                        cobol_line=cobol_line,
-                        java_statement=best_match,
-                        java_line=best_match.line_number,
-                        confidence=best_confidence,
-                        target_cobol=target_cobol,
-                        target_java=best_match.target,
-                        shared_vars=best_shared_vars,
-                    )
+        matched: list[MatchedPair] = []
+        for c, (text, line, target) in enumerate(written):
+            java, confidence, shared = chosen.get(c, (None, MatchConfidence.NONE, set()))
+            matched.append(
+                MatchedPair(
+                    cobol_statement=text,
+                    cobol_line=line,
+                    java_statement=java,
+                    java_line=java and java.line_number,
+                    confidence=confidence,
+                    target_cobol=target,
+                    target_java=java and java.target,
+                    shared_vars=shared,
                 )
-            else:
-                # No match found
-                matched.append(
-                    MatchedPair(
-                        cobol_statement=cobol_stmt,
-                        cobol_line=cobol_line,
-                        java_statement=None,
-                        java_line=None,
-                        confidence=MatchConfidence.NONE,
-                        target_cobol=target_cobol,
-                        target_java=None,
-                    )
-                )
-
+            )
         return matched
 
     def verify_pair(

@@ -32,6 +32,11 @@ _ROUNDED = re.compile(
 )
 
 
+def without_rounded(statement: str) -> str:
+    """The same statement, cutting the result."""
+    return _ROUNDED.sub("", statement)
+
+
 def audit_source(source: str, limits: Limits | None = None) -> dict[str, Any]:
     """Each COMPUTE and MOVE of a source, with what a translation has to take care of."""
     fields = fields_of(DataDivisionScanner().scan_content(source).symbol_table)
@@ -91,7 +96,7 @@ def audit_statement(
             out["status"] = "unknown"
         return answer
 
-    cut = ask(lambda: check_cobol(statement, _ROUNDED.sub("", statement), fields, limits=limits))
+    cut = ask(lambda: check_cobol(statement, without_rounded(statement), fields, limits=limits))
     if cut is None:
         out["status"], out["error"] = "error", out["notes"].pop()
         return out

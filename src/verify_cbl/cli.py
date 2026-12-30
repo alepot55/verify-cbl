@@ -36,7 +36,6 @@ from verify_cbl.exact import (
     ranges_from,
 )
 from verify_cbl.exact.write import write_java
-from verify_cbl.ir import RoundingMode
 from verify_cbl.parsers import find_computes
 
 # CLI app
@@ -337,7 +336,7 @@ def demo() -> None:
             "double tax = Math.round(amount * 0.22 * 100.0) / 100.0;",
         ),
         (
-            "Twenty decimals in the middle, rounded: one input in millions is wrong",
+            "Twenty decimals in the middle, rounded: right on almost every input",
             share,
             "BigDecimal tax = amount.divide(count, 20, RoundingMode.HALF_UP)"
             '.multiply(new BigDecimal("0.22")).setScale(2, RoundingMode.HALF_UP);',
@@ -897,7 +896,7 @@ def translate(
 
 
     from verify_cbl.agent import RuleWriter
-    from verify_cbl.translator import FileTranslator
+    from verify_cbl.translator import FileTranslator, VerificationLevel
 
     console.print()
 
@@ -1027,6 +1026,18 @@ def translate(
             )
         )
 
+        only_tried = sum(b.verification_level == VerificationLevel.STATISTICAL for b in result.blocks)
+        if only_tried:
+            console.print(
+                f"[yellow]No difference found, but not proved:[/yellow] {only_tried} statements"
+            )
+        too_long = sum(b.overflow_risk for b in result.blocks)
+        if too_long:
+            console.print(
+                f"{too_long} results can be too long for their field: there COBOL drops the first "
+                "digits, and this Java keeps them. `verify-cbl batch` shows an input for each."
+            )
+
         if result.verification_failures:
             console.print()
             console.print("[yellow]Verification warnings:[/yellow]")
@@ -1065,7 +1076,7 @@ def translate(
                 java_result = java_extractor.extract_file(output)
 
                 # Match and verify
-                matcher = StatementMatcher(java_rounding=RoundingMode.HALF_UP)
+                matcher = StatementMatcher(assume_fits=True)
                 match_result = matcher.match_and_verify(
                     cobol_result, java_result, cobol_statements
                 )

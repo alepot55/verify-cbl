@@ -1,6 +1,6 @@
 [project]
 name = "verify-cbl"
-version = "0.2.0"
+version = "0.3.0"
 description = "Formal verification engine for COBOL to Java migration - detects penny drift using SMT solvers"
 readme = "README.md"
 authors = [

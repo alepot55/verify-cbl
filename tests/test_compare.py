@@ -126,6 +126,47 @@ class TestStatementMatcher:
 
         assert vars_set == {"WS-NET", "WS-GROSS", "WS-TAX", "WS-DEDUCT"}
 
+    def test_a_line_that_writes_another_field_is_not_taken(self) -> None:
+        source = """\
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-A PIC 9(3)V99.
+       01 WS-P PIC 9(3)V99.
+       01 WS-Q PIC 9(3)V99.
+"""
+        java = JavaStatementExtractor().extract_content(
+            "p = p.multiply(a).setScale(2, RoundingMode.HALF_UP);\n"
+            "q = p.multiply(a).setScale(2, RoundingMode.HALF_UP);\n"
+        )
+        pairs = StatementMatcher().match_statements(
+            DataDivisionScanner().scan_content(source),
+            java,
+            [
+                ("COMPUTE WS-P = 1.", 1),
+                ("COMPUTE WS-P ROUNDED = WS-P * WS-A.", 2),
+                ("COMPUTE WS-Q ROUNDED = WS-P * WS-A.", 3),
+            ],
+        )
+        assert [p.java_line for p in pairs] == [None, 1, 2]
+
+    def test_two_lines_with_the_same_inputs_keep_their_order(self) -> None:
+        source = """\
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-A PIC 9(3)V99.
+       01 WS-STEP-1 PIC 9(3)V99.
+"""
+        half = "step1 = a.divide(new BigDecimal(3), 40, RoundingMode.DOWN)"
+        java = JavaStatementExtractor().extract_content(
+            f"{half}.setScale(2, RoundingMode.HALF_UP);\n{half}.setScale(2, RoundingMode.DOWN);\n"
+        )
+        pairs = StatementMatcher().match_statements(
+            DataDivisionScanner().scan_content(source),
+            java,
+            [("COMPUTE WS-STEP-1 ROUNDED = WS-A / 3.", 1), ("COMPUTE WS-STEP-1 = WS-A / 3.", 2)],
+        )
+        assert [p.java_line for p in pairs] == [1, 2]
+
     def test_a_pair_that_differs_comes_with_a_proved_line(self) -> None:
         source = """\
        DATA DIVISION.
