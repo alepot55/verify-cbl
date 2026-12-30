@@ -947,7 +947,7 @@ class Machine:
         kept = T.rounded(value, f.decimals, mode)
         limit = T.const(f.limit)
         size = T.absolute(kept)
-        too_big = T.at_most(limit, size)
+        too_big = T.either(T.at_most(limit, kept), T.at_most(kept, T.neg(limit)))
         if phrase:
             wrong = T.either(bad, too_big)
             self._keep(name, T.ite(wrong, self.load(name), self._signed_as(f, kept, size)))
@@ -966,8 +966,11 @@ class Machine:
 
     def _dmax(self, exprs: Iterable[Expr], targets: Iterable[tuple[str, str]] = ()) -> int:
         """IBM: the most decimals of the results and of the operands that divide nothing."""
+        exprs = tuple(exprs)
+        last = len(exprs) == 1 and isinstance(exprs[0], Operation) and exprs[0].op == "/"
         most = [
-            self.field_of(n).decimals + (self.rounding_digit and mode != T.DOWN)
+            # A quotient that is the result itself needs the digit: there is nothing else to round.
+            self.field_of(n).decimals + ((self.rounding_digit or last) and mode != T.DOWN)
             for n, mode in targets
         ]
 

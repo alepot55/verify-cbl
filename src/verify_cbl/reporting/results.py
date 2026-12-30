@@ -38,12 +38,13 @@ class CounterExample(BaseModel):
 
     inputs: dict[str, Decimal]
     output_a: Decimal
-    output_b: Decimal
+    output_b: Decimal | None
+    """`None` when the second side gives no number: an exception, or an infinity."""
 
     @property
     def difference(self) -> Decimal:
         """Absolute difference between the two outputs."""
-        return abs(self.output_a - self.output_b)
+        return abs(self.output_a - (self.output_b or Decimal(0)))
 
     @property
     def difference_cents(self) -> int:
@@ -65,9 +66,9 @@ class VerificationResult(BaseModel):
     """
     Result of a symbolic equivalence verification.
 
-    is_equivalent=True means Z3 proved UNSAT (no counter-example exists).
-    is_equivalent=False means Z3 found SAT (counter-example found).
-    is_unknown=True means Z3 timed out or couldn't determine (UNKNOWN).
+    is_equivalent=True means no input gives two different amounts: it is proved.
+    is_equivalent=False comes with an input where the amounts differ.
+    is_unknown=True means that neither was found.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -119,7 +120,7 @@ class VerificationResult(BaseModel):
         """Factory for creating a SAT (divergent) result."""
         # Determine severity based on drift magnitude
         drift_cents = counter_example.difference_cents
-        if drift_cents >= 1:
+        if drift_cents >= 1 or counter_example.output_b is None:
             severity = Severity.CRITICAL
         elif counter_example.difference > 0:
             severity = Severity.WARNING

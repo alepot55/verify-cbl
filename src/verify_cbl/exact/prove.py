@@ -149,6 +149,23 @@ class _Search:
         x = -x if d.low < 0 and rng.random() < 0.5 else x
         return min(max(x, d.low), d.high)
 
+    def simpler(self, steps: tuple[int, ...]) -> tuple[int, ...]:
+        """Another input that fails, with rounder numbers."""
+        best = list(steps)
+        for _ in range(2):
+            for at, d in enumerate(self.domains):
+                one, sign = 10**d.scale, -1 if best[at] < 0 else 1
+                round_ones = [0] + [one * n for n in (1, 2, 5, 10, 50, 100, 500, 1000, 5000, 10_000)]
+                shorter = [abs(best[at]) // 10**n * 10**n for n in range(len(str(abs(best[at]))) - 1, 0, -1)]
+                for size in (*round_ones, *shorter):
+                    if size >= abs(best[at]):
+                        continue
+                    trial = (*best[:at], sign * size, *best[at + 1 :])
+                    if d.low <= sign * size <= d.high and self.fails(trial):
+                        best[at] = sign * size
+                        break
+        return tuple(best)
+
     def look(self) -> tuple[int, ...] | None:
         return next((p for p in self.points() if self.fails(p)), None)
 
@@ -176,6 +193,7 @@ def decide(q: Question, limits: Limits | None = None) -> Verdict:
             )
         if not search.fails(steps):
             raise AssertionError(f"a difference that is not there: {steps}")
+        steps = search.simpler(steps)
         inputs = {n: d.value(x) for n, d, x in zip(search.names, search.domains, steps, strict=True)}
         broken = T.evaluate(q.broken, inputs)
         return Verdict(
@@ -219,27 +237,28 @@ class _Work:
         """`None` when there is no difference. Raises when it cannot be told."""
         return self._case(Algebra(self.q.domains), 0)
 
-    def _goal(self, algebra: Algebra) -> Term:
+    def _goal(self, algebra: Algebra) -> tuple[Term, Term]:
+        """What is left to show, and the same with all that was supposed on the way."""
         q = self.q
         if algebra.cond(q.ignored) is T.TRUE:
-            return T.TRUE
+            return T.TRUE, T.TRUE
         for part in _alternatives(q.ignored):
             algebra.suppose(part, False)
         broken = algebra.cond(q.broken)
         same = algebra.close(q.left, q.right, q.slack)
         good = T.both(T.negate(broken), same)
         if good is T.TRUE:
-            return good
+            return good, good
         # What was supposed so far is lost on who tries inputs: say it again.
         ignored = Algebra(algebra.domains, algebra.order).cond(q.ignored)
         facts = (c if value else T.negate(c) for c, value in algebra.truth.items())
-        return T.either(ignored, good, *(T.negate(f) for f in facts))
+        return good, T.either(ignored, good, *(T.negate(f) for f in facts))
 
     def _case(self, algebra: Algebra, depth: int) -> dict[str, int] | None:
         self.cases += 1
         if self.cases > self.limits.cases or time.perf_counter() > self.deadline:
             raise _Hard
-        goal = self._goal(algebra)
+        short, goal = self._goal(algebra)
         if goal is T.TRUE:
             return None
         sweep = Sweep(goal, algebra)
@@ -249,7 +268,7 @@ class _Work:
                 return self._every(sweep)
             except TooWide:
                 pass
-        test = self._split_on(goal)
+        test = self._split_on(short)
         if test is not None and depth < 40:
             for value in (True, False):
                 found = self._case(algebra.child(test, value), depth + 1)
