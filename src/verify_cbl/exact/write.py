@@ -77,7 +77,20 @@ def _line(s: C.Statement, machine: C.Machine, name: Callable[[str], str], drop_d
         text += f'.remainder(new BigDecimal("{f.limit}"))'
     if drop_digits and not f.signed:
         text += ".abs()"
-    return f"BigDecimal {_name(target, name)} = {text};"
+    result = _name(target, name)
+    # A field that is also an input is there already: Java refuses to declare it twice.
+    known = _reads(value, target)
+    return f"{'' if known else 'BigDecimal '}{result} = {text};"
+
+
+def _reads(e: C.Expr, field: str) -> bool:
+    if isinstance(e, C.Name):
+        return e.text == field
+    if isinstance(e, C.Minus):
+        return _reads(e.of, field)
+    if isinstance(e, C.Call):
+        return any(_reads(a, field) for a in e.arguments)
+    return not isinstance(e, C.Number) and (_reads(e.left, field) or _reads(e.right, field))
 
 
 def _name(field: str, name: Callable[[str], str]) -> str:

@@ -253,12 +253,22 @@ def round_quotient(n: int, d: int, mode: str) -> int:
     return -size if n < 0 else size
 
 
+def digits_of(n: int) -> int:
+    """How many decimal digits n has. `len(str(n))` stops at 4,300 digits, which a power passes."""
+    n = abs(n)
+    count = max(n.bit_length() - 1, 0) * 3010299956 // 10**10
+    power = 10**count
+    while power <= n:
+        count, power = count + 1, power * 10
+    return max(count, 1)
+
+
 def round_significant(value: Fraction, digits: int, mode: str) -> Fraction:
     if value == 0 or digits == 0:
         return value
     size = abs(value)
     # exponent e with 10**e <= size < 10**(e + 1)
-    exponent = len(str(size.numerator)) - len(str(size.denominator))
+    exponent = digits_of(size.numerator) - digits_of(size.denominator)
     if size < Fraction(10) ** exponent:
         exponent -= 1
     return round_fraction(value, digits - 1 - exponent, mode)

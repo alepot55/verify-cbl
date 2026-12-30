@@ -13,6 +13,7 @@ from benchmarks.cases import BENCHMARK_CASES
 from tests import random_lines
 from verify_cbl.audit import audit_source
 from verify_cbl.cli import app
+from verify_cbl.exact import terms as T
 from verify_cbl.exact import (
     Answer,
     CheckError,
@@ -103,6 +104,16 @@ class TestStatement:
     def test_the_whole_range_of_the_pic_is_proved(self) -> None:
         line = 'tax = amount.multiply(new BigDecimal("0.22")).setScale(2, RoundingMode.HALF_UP);'
         assert check_statement(TAX, line, FIELDS).same
+
+    def test_a_target_that_is_also_an_input_is_not_declared_again(self) -> None:
+        written = write_java("COMPUTE WS-A ROUNDED = WS-A * 1.05.", "WS-A:9(5)V99")
+        assert written is not None and written.java.startswith("a = a.multiply(")
+
+    def test_a_power_too_long_to_print_is_still_a_number(self) -> None:
+        for n in (0, 1, 9, 10, 99, 100, 2**64, 10**40 - 1, 10**40):
+            assert T.digits_of(n) == len(str(n))
+        assert T.digits_of(10**6000) == 6001
+        assert T.digits_of(-(10**6000) + 1) == 6000
 
     def test_a_line_can_start_with_new(self) -> None:
         line = 'new BigDecimal("0.22").multiply(amount).setScale(2, RoundingMode.HALF_UP)'

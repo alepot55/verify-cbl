@@ -79,6 +79,9 @@ class Verdict:
 @dataclass
 class Limits:
     tries: int = 10_000
+    more_tries: int = 300_000
+    """Tried when there is no proof, for `more_seconds` at most."""
+    more_seconds: float = 4.0
     every_input: int = 30_000_000
     """How many inputs are few enough to try them all."""
     one_by_one: int = 300_000
@@ -169,6 +172,21 @@ class _Search:
     def look(self) -> tuple[int, ...] | None:
         return next((p for p in self.points() if self.fails(p)), None)
 
+    def look_longer(self) -> tuple[int, ...] | None:
+        """For when there is no proof: many more inputs, half of them with every digit in use."""
+        rng = random.Random(self.limits.seed + 1)
+        end = time.perf_counter() + self.limits.more_seconds
+        for n in range(self.limits.more_tries):
+            if n % 64 == 0 and time.perf_counter() > end:
+                break
+            if n % 2:
+                point = tuple(rng.randint(d.low, d.high) for d in self.domains)
+            else:
+                point = tuple(self._pick(rng, d) for d in self.domains)
+            if self.fails(point):
+                return point
+        return None
+
 
 def _alternatives(c: Term) -> list[Term]:
     """The conditions of which at least one holds when `c` does."""
@@ -209,6 +227,9 @@ def decide(q: Question, limits: Limits | None = None) -> Verdict:
     try:
         model = work.settle()
     except (_Hard, TooBig, RecursionError):
+        found = search.look_longer()
+        if found is not None:
+            return different(found)
         return Verdict(
             Answer.UNKNOWN, How.TRIED, tried=search.tried, seconds=time.perf_counter() - started
         )

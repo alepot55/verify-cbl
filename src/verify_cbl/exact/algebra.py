@@ -386,10 +386,10 @@ class Algebra:
     def _range_pow(a: Range, n: Range) -> Range:
         if n.low < 0:
             raise TooBig
-        top = max(len(str(a.size.numerator)), len(str(a.low.denominator)), 1) * int(n.high)
+        top = max(T.digits_of(a.size.numerator), T.digits_of(a.low.denominator), 1) * int(n.high)
         if top > 4000:
             # Too long to write down: a power of ten that is surely above.
-            longest = len(str(int(a.size) + 1)) * int(n.high)
+            longest = T.digits_of(int(a.size) + 1) * int(n.high)
             if longest > 40_000:
                 raise TooBig
             high = Fraction(10**longest)
@@ -613,7 +613,7 @@ class Algebra:
                 if atom.op == "round" and digits <= 0:
                     return exact
                 if atom.op == "sig":
-                    whole = len(str(int(self.range(inner).size)))
+                    whole = T.digits_of(int(self.range(inner).size))
                     if whole + max(digits, 0) <= atom.data[0]:
                         return exact
         if atom.op != "round" or atom.data[1] != T.DOWN:
@@ -875,6 +875,6 @@ def _short_decimal(c: Fraction) -> Fraction:
             return c
         if Fraction(near) == c:
             short = Fraction(repr(near))
-            if len(str(short.numerator)) <= 15:
+            if T.digits_of(short.numerator) <= 15:
                 return short
     return c
