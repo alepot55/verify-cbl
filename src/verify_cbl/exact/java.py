@@ -225,7 +225,7 @@ class Reader:
             pass
         if self.take("return"):
             return Return(None if self.at(";") else self.expression(), line)
-        if self.now.kind == "word" and self.ahead().kind == "word":
+        if self.now.kind == "word" and self.ahead().kind == "word" and not self.at("new"):
             kind = self.word()
             name = self.word()
             if kind in ("float", "Float"):

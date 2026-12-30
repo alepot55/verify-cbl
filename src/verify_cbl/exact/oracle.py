@@ -81,7 +81,7 @@ def run_cobol(
         # The longest names first, so that A does not change A-B.
         pattern = "|".join(sorted((re.escape(n) for n in names), key=len, reverse=True))
         body = re.sub(
-            rf"(?<![\w-])({pattern})(?![\w-])",
+            rf"(?<!\w)(?<!\w-)({pattern})(?![\w-])",
             lambda m, names=names: names[m.group().upper()],  # type: ignore[misc]
             case.statement.strip().rstrip("."),
             flags=re.IGNORECASE,

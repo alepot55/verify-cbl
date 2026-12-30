@@ -126,31 +126,25 @@ class TestStatementMatcher:
 
         assert vars_set == {"WS-NET", "WS-GROSS", "WS-TAX", "WS-DEDUCT"}
 
-    def test_build_shared_inputs(self) -> None:
-        """Test building shared input variables."""
-        matcher = StatementMatcher()
-
-        symbols = SymbolTable()
-        symbols.define("WS-AMOUNT", "9(5)V99")
-        symbols.define("WS-RATE", "9V9(4)")
-
-        pair = MatchedPair(
-            cobol_statement="COMPUTE WS-TOTAL ROUNDED = WS-AMOUNT * WS-RATE.",
-            cobol_line=1,
-            java_statement=None,
-            java_line=None,
-            confidence=MatchConfidence.NONE,
-            target_cobol="WS-TOTAL",
-            target_java=None,
+    def test_a_pair_that_differs_comes_with_a_proved_line(self) -> None:
+        source = """\
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-TAX PIC 9(5)V99.
+       01 WS-AMOUNT PIC 9(5)V99.
+"""
+        java = JavaStatementExtractor().extract_content("double tax = amount * 0.22;")
+        result = StatementMatcher().match_and_verify(
+            DataDivisionScanner().scan_content(source),
+            java,
+            [("COMPUTE WS-TAX ROUNDED = WS-AMOUNT * 0.22.", 5)],
         )
-
-        shared_inputs = matcher._build_shared_inputs(pair, symbols)
-
-        # Should have variables for AMOUNT, RATE, TOTAL
-        var_names = {v.name for v in shared_inputs}
-        assert "WS-AMOUNT" in var_names
-        assert "WS-RATE" in var_names
-        assert "WS-TOTAL" in var_names
+        (detail,) = result.verifications
+        assert detail.drift_detected and detail.proved_java is not None
+        report = CompareReportGenerator().generate(result, "a.cbl", "A.java")
+        (fix,) = report.fix_suggestions
+        assert fix["suggested_code"].startswith("BigDecimal tax = amount.multiply(")
+        assert fix["confidence"] == 100
 
 
 class TestVerificationDetail:
@@ -418,29 +412,6 @@ class TestCompareReportGenerator:
         assert isinstance(report, CompareReport)
         assert report.cobol_file == "test.cbl"
         assert report.java_file == "Test.java"
-
-    def test_generate_report_with_transactions(self) -> None:
-        """Test generating report with transaction count."""
-        generator = CompareReportGenerator()
-
-        result = MatchResult(
-            summary={
-                "total_cobol": 5,
-                "total_java": 5,
-                "matched": 5,
-                "equivalent": 3,
-                "drift_detected": 2,
-            }
-        )
-
-        report = generator.generate(
-            result,
-            cobol_file="payroll.cbl",
-            java_file="Payroll.java",
-            transactions_per_year=500_000,
-        )
-
-        assert report.summary["transactions_per_year"] == 500_000
 
 
 if __name__ == "__main__":

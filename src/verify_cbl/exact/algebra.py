@@ -384,6 +384,8 @@ class Algebra:
 
     @staticmethod
     def _range_pow(a: Range, n: Range) -> Range:
+        if n.low < 0:
+            raise TooBig
         top = max(len(str(a.size.numerator)), len(str(a.low.denominator)), 1) * int(n.high)
         if top > 4000:
             # Too long to write down: a power of ten that is surely above.
